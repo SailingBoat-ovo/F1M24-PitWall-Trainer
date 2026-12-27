@@ -1,0 +1,1072 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>F1 Manager 2024 实时 &amp; 离线修改器 · Pit-Wall Trainer</title>
+  <link rel="stylesheet" href="/static/style.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Top Header -->
+    <header class="topbar">
+      <div class="brand">
+        <span class="brand-flag">F1M24</span>
+        <div>
+          <div class="brand-title">F1 Manager 2024 实时修改器 <span class="ver-pill">实时内存 + 离线存档</span></div>
+          <div class="brand-sub" id="saveMetaLine">正在检测游戏进程与本地存档...</div>
+        </div>
+      </div>
+
+      <div class="live-top-bar">
+        <button class="live-pill live-off" id="liveStatusPill" title="点击立即连接/扫描 F1Manager24.exe">
+          <span class="live-dot"></span>
+          <span id="liveStatusPillText">未检测到游戏进程</span>
+        </button>
+      </div>
+
+      <div class="save-bar">
+        <span class="save-only-ctrl hidden" id="saveBarGroup" style="display:inline-flex;align-items:center;gap:8px;">
+          <select id="saveSelect" class="select-input save-select" title="仅「离线生涯存档修改」分页使用，实时修改/精彩瞬间无需存档"></select>
+          <button class="btn btn-ghost" id="btnBrowse" title="浏览其他目录的 .sav 文件">📂 浏览</button>
+          <button class="btn btn-ghost" id="btnReload" title="重新从磁盘读取当前存档">🔄 刷新</button>
+          <button class="btn btn-primary btn-commit" id="btnCommit" title="仅「离线生涯存档修改」分页需要写入存档；「实时内存修改」直接生效无需存档！">
+            <span class="dirty-dot" id="dirtyDot"></span>
+            💾 写入存档
+          </button>
+        </span>
+        <button class="btn btn-ghost" id="btnLangToggle" title="Switch UI language to English">🌐 EN</button>
+        <button class="btn btn-ghost" id="btnShowOverlay" title="弹出并置顶游戏内悬浮修改器 (快捷键 F9 / Insert)">🪟 游戏浮窗</button>
+        <button class="btn btn-ghost" id="btnShutdown" title="完全关闭后台服务并退出修改器">⏻ 退出</button>
+      </div>
+    </header>
+
+    <!-- Backend disconnect alert banner -->
+    <div class="external-banner hidden" id="backendDownBanner" style="background:rgba(220,38,38,0.22);border-color:#ef4444;color:#fecaca;">
+      <span>⚠️ 本地修改器后台服务已断开！请重新双击「F1M24_Trainer.bat」启动后台后再操作。</span>
+    </div>
+
+    <!-- External save change alert banner -->
+    <div class="external-banner hidden" id="externalBanner">
+      <span>⚡ 检测到游戏刚刚更新了当前存档文件！</span>
+      <button class="btn btn-sm btn-amber" id="btnBannerReload">立即重新加载最新数据</button>
+    </div>
+
+    <div class="workspace">
+      <!-- Sidebar -->
+      <aside class="sidebar">
+        <nav class="nav-list">
+          <div class="nav-group-label">⚡ 游戏内实时修改 (免读档)</div>
+          <button class="nav-item nav-item-live active" data-tab="live-memory">
+            <span class="nav-icon">⚡</span>
+            <span>实时比赛修改</span>
+            <span class="nav-live-tag" id="navLiveTag">LIVE</span>
+          </button>
+
+          <div class="nav-group-label mt-8">💾 离线存档修改 (生涯/排位)</div>
+          <button class="nav-item" data-tab="qualifying">
+            <span class="nav-icon">⏱️</span>
+            <span>排位成绩 &amp; 发车位</span>
+          </button>
+          <button class="nav-item" data-tab="career">
+            <span class="nav-icon">🏆</span>
+            <span>资金 / 车手 / 赛历天气</span>
+          </button>
+          <button class="nav-item" data-tab="race-control">
+            <span class="nav-icon">🚦</span>
+            <span>存档赛会 &amp; 撞车</span>
+          </button>
+          <button class="nav-item" data-tab="cars-telemetry">
+            <span class="nav-icon">⛽</span>
+            <span>存档油量 / 轮胎 / 车损</span>
+          </button>
+          <button class="nav-item" data-tab="backups">
+            <span class="nav-icon">🛡️</span>
+            <span>存档备份 &amp; 还原</span>
+          </button>
+          <button class="nav-item" data-tab="sql">
+            <span class="nav-icon">🛠️</span>
+            <span>高级 SQL 终端</span>
+          </button>
+        </nav>
+
+        <div class="sidebar-card" id="statusCard">
+          <div class="sc-label" id="sbCardTitle">⚡ 实时游戏状态 (免存档)</div>
+          <div class="sc-value" id="sbTeam">等待进入比赛...</div>
+          <div class="sc-row"><span id="sbLbl1">模式</span><strong id="sbSeason">实时直连 (零存档)</strong></div>
+          <div class="sc-row"><span id="sbLbl2">赛道</span><strong id="sbBalance">--</strong></div>
+          <div class="sc-row"><span id="sbLbl3">数据源</span><strong id="sbMidStatus">内存直读</strong></div>
+          <div class="sc-row"><span id="sbLbl4">阶段</span><strong id="sbWeekend">--</strong></div>
+        </div>
+
+        <div class="sidebar-tip">
+          <strong>⚡ 实时模式 (全模式通用)：</strong><br />
+          支持 <b>生涯 / 自建车队 / 精彩瞬间 / 赛事回放</b>，<b>完全不依赖任何存档</b>！<br />
+          车手名、车队、轮胎库存全部直接读取游戏内存，改完立刻生效。
+        </div>
+
+        <div class="sidebar-tip" style="margin-top:8px;font-size:11px;opacity:0.85;">
+          <strong>GPL-3.0 Open Source</strong><br />
+          <a href="https://github.com/SailingBoat-ovo/F1M24-PitWall-Trainer" target="_blank" rel="noopener noreferrer" style="color:#60a5fa;text-decoration:none;word-break:break-all;">github.com/SailingBoat-ovo/F1M24-PitWall-Trainer</a>
+        </div>
+      </aside>
+
+      <!-- Main Panel -->
+      <main class="main-content">
+        <!-- TAB 0 (DEFAULT): LIVE IN-GAME MEMORY TRAINER -->
+        <section class="tab-panel active" id="tab-live-memory">
+          <div class="live-conn-bar" id="liveConnBar">
+            <div class="live-conn-left">
+              <div class="live-conn-title" id="liveConnTitle">⚪ 正在等待 F1Manager24.exe ...</div>
+              <div class="live-conn-sub" id="liveConnSub">启动游戏并进入比赛（练习/排位/冲刺/正赛）后，点击右侧按钮或等待自动附加，即可实时修改内存！</div>
+              <div class="live-conn-err hidden" id="liveConnErr"></div>
+            </div>
+            <div class="live-conn-actions">
+              <label class="checkbox-label">
+                <input type="checkbox" id="liveAutoRefresh" checked />
+                自动同步 (1秒)
+              </label>
+              <button class="btn btn-primary" id="btnLiveAttach">⚡ 连接 / 扫描比赛内存</button>
+            </div>
+          </div>
+
+          <div class="status-strip">
+            <div class="metric-box">
+              <div class="metric-label">实时阶段 / 圈数</div>
+              <div class="metric-val" id="lvStageLap">未进入比赛</div>
+            </div>
+            <div class="metric-box">
+              <div class="metric-label">实时模拟时间 (SimTime)</div>
+              <div class="metric-val" id="lvSimTime">--</div>
+            </div>
+            <div class="metric-box">
+              <div class="metric-label">实时安全车 / 后台锁定</div>
+              <div class="metric-val" id="lvScState">--</div>
+            </div>
+            <div class="metric-box">
+              <div class="metric-label">实时赛会旗帜</div>
+              <div class="metric-val flag-tags" id="lvFlags"><span class="badge badge-blue">等待连接</span></div>
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <!-- Live Race Control -->
+            <div class="card">
+              <div class="card-header">
+                <h3>🚦 实时赛会控制 (游戏内下一帧立刻生效)</h3>
+                <span class="badge badge-green" id="lvRcActiveTag">直连 FRaceControl</span>
+              </div>
+              <div class="card-body">
+                <div class="action-grid">
+                  <button class="btn btn-red btn-lg" onclick="liveRaceControl('red_flag')">🟥 立刻触发红旗</button>
+                  <button class="btn btn-amber btn-lg" onclick="liveRaceControl('safety_car')">🟨 立刻召唤安全车 (SC)</button>
+                  <button class="btn btn-orange btn-lg" onclick="liveRaceControl('vsc')">🟧 立刻召唤虚拟安全车 (VSC)</button>
+                  <button class="btn btn-yellow" onclick="liveRaceControl('double_yellow')">⚠️ 立刻出示双黄旗</button>
+                  <button class="btn btn-ghost" onclick="liveRaceControl('end_safety_car')">🏁 安全车本圈撤回</button>
+                  <button class="btn btn-ghost" onclick="liveRaceControl('end_vsc')">⏱️ 立即结束 VSC</button>
+                </div>
+                <div class="btn-row mt-8">
+                  <button class="btn btn-green flex-1" onclick="liveRaceControl('green_flag')">🟩 清除全部旗帜 · 立刻恢复绿旗</button>
+                  <div class="inline-ctrl">
+                    <span class="muted" style="font-size:12px;">红旗跳过(秒)</span>
+                    <input type="number" id="lvRedSkip" class="text-input text-input-sm" value="600" min="60" max="1800" />
+                  </div>
+                </div>
+                <div class="force-status-line mt-8" id="lvForceIndicators"></div>
+              </div>
+            </div>
+
+            <!-- Live Driver Crash / Spin / Lockup -->
+            <div class="card">
+              <div class="card-header">
+                <h3>💥 实时让指定车手撞车 / 打滑 / 锁死</h3>
+              </div>
+              <div class="card-body">
+                <div class="form-row">
+                  <label>选择赛道上的车手 (实时名次排序)</label>
+                  <select id="lvCrashCar" class="select-input"></select>
+                </div>
+                <div class="form-grid-2">
+                  <div class="form-row">
+                    <label>事故后联动赛会</label>
+                    <select id="lvCrashCascade" class="select-input">
+                      <option value="none">交给游戏赛会自然判定</option>
+                      <option value="safety_car">同步立刻召唤安全车 (SC)</option>
+                      <option value="red_flag">同步立刻触发红旗 (Red Flag)</option>
+                      <option value="vsc">同步立刻触发 VSC</option>
+                    </select>
+                  </div>
+                  <div class="form-row" style="justify-content:flex-end;">
+                    <label class="checkbox-label" style="margin-bottom:7px;">
+                      <input type="checkbox" id="lvCrashDamage" checked />
+                      撞车时附带前翼/悬挂彻底损毁
+                    </label>
+                  </div>
+                </div>
+                <div class="action-grid">
+                  <button class="btn btn-red btn-lg" onclick="liveIncident('crash_dnf')">💥 立刻撞车退赛 (Crash+DNF)</button>
+                  <button class="btn btn-orange btn-lg" onclick="liveIncident('spin')">🌀 实时打滑失控 (Live Spin)</button>
+                  <button class="btn btn-amber" onclick="liveIncident('lockup')">🔥 实时刹车锁死 (Lockup)</button>
+                  <button class="btn btn-yellow" onclick="liveIncident('run_wide')">↪️ 实时冲出赛道 (Run Wide)</button>
+                </div>
+                <div class="btn-row mt-8">
+                  <button class="btn btn-ghost flex-1" onclick="liveIncident('crash')">⚠️ 仅撞车停摆 (不强制标DNF)</button>
+                  <button class="btn btn-green flex-1" onclick="liveIncident('clear')">💚 实时修好车损 / 恢复参赛</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="grid-2 mt-16">
+            <!-- Live Batch & Freeze Presets -->
+            <div class="card">
+              <div class="card-header">
+                <h3>⚡ 一键实时预设 &amp; 后台数值锁定 (每 0.2s 刷新)</h3>
+                <span class="badge badge-amber" id="lvFreezeCount">已锁定 0 项</span>
+              </div>
+              <div class="card-body">
+                <div class="preset-grid">
+                  <button class="preset-btn preset-gold" onclick="liveBatch('player_freeze_all')">
+                    <div class="preset-title">🔒 本队双车全项无限锁定</div>
+                    <div class="preset-desc">持续锁死 100kg油 + 100%新胎95°C + 满ERS + 零车损</div>
+                  </button>
+                  <button class="preset-btn preset-green" onclick="liveBatch('clear_all_freezes')">
+                    <div class="preset-title">🔓 解除全部实时数值锁定</div>
+                    <div class="preset-desc">停止所有后台锁定，恢复游戏正常消耗</div>
+                  </button>
+                  <button class="preset-btn preset-blue" onclick="liveBatch('player_god_mode')">
+                    <div class="preset-title">🛡️ 本队双车立刻满状态</div>
+                    <div class="preset-desc">一次性加满 110kg油 + 100%新胎 + 100%ERS + 修车</div>
+                  </button>
+                  <button class="preset-btn preset-red" onclick="liveBatch('chaos_crash_sc')">
+                    <div class="preset-title">🌪️ 实时大混乱模式</div>
+                    <div class="preset-desc">当前领跑前两名对手立刻撞车退赛 + 安全车出动</div>
+                  </button>
+                  <button class="preset-btn preset-amber" onclick="liveBatch('ai_empty_fuel')">
+                    <div class="preset-title">⛽ 对手全员立刻抽干油量</div>
+                    <div class="preset-desc">所有对手实时油量降至 0.4 kg</div>
+                  </button>
+                  <button class="preset-btn preset-orange" onclick="liveBatch('ai_worn_tyres')">
+                    <div class="preset-title">🔥 对手全员立刻 5% 爆胎</div>
+                    <div class="preset-desc">所有对手实时轮胎降至 5% + 135°C 过热</div>
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <!-- Live Weather Control -->
+            <div class="card">
+              <div class="card-header">
+                <h3>🌦️ 实时赛道天气立即切换 (FWeatherManager)</h3>
+                <span class="muted" id="lvWeatherNow" style="font-size:12px;">当前: --</span>
+              </div>
+              <div class="card-body">
+                <div class="form-grid-2">
+                  <div class="form-row">
+                    <label>天气状况</label>
+                    <select id="lvWeatherState" class="select-input">
+                      <option value="1">☀️ 晴朗 (Sunny)</option>
+                      <option value="2">⛅ 多云转晴 (PartlySunny)</option>
+                      <option value="4">☁️ 阴天 (Cloudy)</option>
+                      <option value="8">🌦️ 小雨 (LightRain)</option>
+                      <option value="16">🌧️ 中雨 (ModerateRain)</option>
+                      <option value="32">⛈️ 暴雨 (HeavyRain)</option>
+                    </select>
+                  </div>
+                  <div class="form-row">
+                    <label>降雨强度 (0 ~ 1.0)</label>
+                    <input type="number" step="0.05" min="0" max="1" id="lvRain" class="text-input" value="0" />
+                  </div>
+                </div>
+                <div class="form-grid-3">
+                  <div class="form-row">
+                    <label>赛道积水 (mm)</label>
+                    <input type="number" step="0.2" min="0" max="10" id="lvWater" class="text-input" value="0" />
+                  </div>
+                  <div class="form-row">
+                    <label>赛道温度 (°C)</label>
+                    <input type="number" step="1" min="5" max="65" id="lvTrackTemp" class="text-input" value="34" />
+                  </div>
+                  <div class="form-row">
+                    <label>环境气温 (°C)</label>
+                    <input type="number" step="1" min="5" max="50" id="lvAmbientTemp" class="text-input" value="24" />
+                  </div>
+                </div>
+                <div class="btn-row mt-8">
+                  <button class="btn btn-sm btn-ghost" onclick="lvWeatherPreset(1, 0, 0, 36, 25)">☀️ 立刻晴天</button>
+                  <button class="btn btn-sm btn-ghost" onclick="lvWeatherPreset(8, 0.35, 1.8, 22, 18)">🌦️ 立刻小雨</button>
+                  <button class="btn btn-sm btn-ghost" onclick="lvWeatherPreset(16, 0.7, 3.8, 20, 16)">🌧️ 立刻中雨</button>
+                  <button class="btn btn-sm btn-ghost" onclick="lvWeatherPreset(32, 1.0, 6.0, 17, 14)">⛈️ 立刻暴雨</button>
+                  <button class="btn btn-primary flex-1" id="btnLvApplyWeather">⚡ 立即应用实时天气</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Live All-Teams Pit Stop & Strategy Command Center -->
+          <div class="card mt-16" id="lvStrategyCard">
+            <div class="card-header">
+              <h3>🔧 全车队进站指挥 &amp; 轮胎 / 燃油 / ERS / DRS 策略总控 <span class="muted" style="font-weight:400;font-size:12px;">（用户不动 = 100% 游戏自带 AI 自动决策）</span></h3>
+              <div class="header-actions">
+                <span class="badge badge-green" id="lvOverrideBadge">全员游戏 AI 自动</span>
+                <button class="btn btn-sm btn-ghost" onclick="lvStratReset(false)">🤖 该车恢复AI自动</button>
+                <button class="btn btn-sm btn-green" onclick="lvStratReset(true)">🤖 全场恢复AI自动</button>
+              </div>
+            </div>
+            <div class="card-body">
+              <div class="strat-top-row">
+                <div class="form-row" style="flex:1;min-width:260px;margin-bottom:0;">
+                  <label>选择目标车手（支持全部 20/22 辆车 · 本队与所有对手车队）</label>
+                  <select id="lvStratCar" class="select-input"></select>
+                </div>
+                <div class="strat-live-info" id="lvStratInfo">等待进入比赛实时同步车手策略与轮胎库存...</div>
+              </div>
+
+              <div class="grid-2 mt-12">
+                <!-- Left: Pit Stop & Tyre Compound -->
+                <div class="strat-subbox">
+                  <div class="strat-subhead">
+                    <span>🏁 进站换胎指令 <span class="muted">(进站驶入维修区后自动交还游戏 AI)</span></span>
+                    <label class="checkbox-label" style="font-size:12px;">
+                      <input type="checkbox" id="lvPitReplaceFW" />
+                      顺便更换前翼
+                    </label>
+                  </div>
+                  <div class="tyre-picker" id="lvPitTyrePicker">
+                    <button type="button" class="tyre-pick-btn" data-comp="0" onclick="lvSelectPitComp(0)">⚪ 硬胎 H <span class="tyre-stock" id="lvStk0"></span></button>
+                    <button type="button" class="tyre-pick-btn" data-comp="1" onclick="lvSelectPitComp(1)">🟡 中性 M <span class="tyre-stock" id="lvStk1"></span></button>
+                    <button type="button" class="tyre-pick-btn active" data-comp="2" onclick="lvSelectPitComp(2)">🔴 软胎 S <span class="tyre-stock" id="lvStk2"></span></button>
+                    <button type="button" class="tyre-pick-btn" data-comp="3" onclick="lvSelectPitComp(3)">🟢 半雨 I <span class="tyre-stock" id="lvStk3"></span></button>
+                    <button type="button" class="tyre-pick-btn" data-comp="4" onclick="lvSelectPitComp(4)">🔵 全雨 W <span class="tyre-stock" id="lvStk4"></span></button>
+                  </div>
+                  <div class="btn-row mt-8">
+                    <button class="btn btn-red flex-1" onclick="lvSendPit(false, null)">🏁 本圈进站换此胎 (Box Now)</button>
+                    <button class="btn btn-ghost" onclick="lvSendPit(true, null)">❌ 取消进站</button>
+                  </div>
+                  <div class="btn-row mt-8">
+                    <button class="btn btn-sm btn-orange flex-1" onclick="lvSendPit(false, 'all_ai')">😈 全部对手本圈进站换此胎</button>
+                    <button class="btn btn-sm btn-blue" onclick="lvSendPit(false, 'player')">⭐ 本队双车进站</button>
+                    <button class="btn btn-sm btn-ghost" onclick="lvSendPit(true, 'all_ai')">🛑 取消对手进站</button>
+                  </div>
+                </div>
+
+                <!-- Right: Tyre / Fuel / ERS / DRS & Tactics -->
+                <div class="strat-subbox">
+                  <div class="strat-subhead">
+                    <span>⚙️ 轮胎 / 油量 / ERS / DRS 策略 <span class="muted">(选「游戏自动」即零写入)</span></span>
+                  </div>
+                  <div class="strat-grid">
+                    <div class="form-row">
+                      <label>轮胎推进 (Tyre)</label>
+                      <select id="lvSt_tyre_strategy" class="select-input">
+                        <option value="auto">🤖 游戏自动 (AI)</option>
+                        <option value="0">🔥 全力推胎 (Attack)</option>
+                        <option value="1">🟠 激进 (Aggressive)</option>
+                        <option value="2">⚪ 标准 (Standard)</option>
+                        <option value="3">🟢 轻踩 (Light)</option>
+                        <option value="4">🧊 省胎 (Conserve)</option>
+                      </select>
+                    </div>
+                    <div class="form-row">
+                      <label>燃油模式 (Fuel)</label>
+                      <select id="lvSt_fuel_strategy" class="select-input">
+                        <option value="auto">🤖 游戏自动 (AI)</option>
+                        <option value="0">🔥 推油 (Push)</option>
+                        <option value="1">⚪ 标准 (Balanced)</option>
+                        <option value="2">🧊 省油 (Conserve)</option>
+                      </select>
+                    </div>
+                    <div class="form-row">
+                      <label>ERS 能量策略</label>
+                      <select id="lvSt_ers_strategy" class="select-input">
+                        <option value="auto">🤖 游戏自动 (AI)</option>
+                        <option value="2">⚡ 全力部署 (Deploy)</option>
+                        <option value="0">⚪ 中性 (Neutral)</option>
+                        <option value="1">🔋 回收充电 (Harvest)</option>
+                        <option value="3">🛡️ 保电 (TopUp)</option>
+                      </select>
+                    </div>
+                    <div class="form-row">
+                      <label>DRS 尾翼控制</label>
+                      <select id="lvSt_drs_mode" class="select-input">
+                        <option value="auto">🤖 游戏自动 (原版DRS区)</option>
+                        <option value="force_open">⚡ 强制常开 DRS (全场加速)</option>
+                        <option value="force_off">🚫 强制禁用 DRS</option>
+                      </select>
+                    </div>
+                    <div class="form-row">
+                      <label>ERS 超车/防守辅助</label>
+                      <select id="lvSt_ers_assist" class="select-input">
+                        <option value="auto">🤖 游戏自动 (AI)</option>
+                        <option value="1">✅ 开启攻防辅助</option>
+                        <option value="0">❌ 关闭攻防辅助</option>
+                      </select>
+                    </div>
+                    <div class="form-row">
+                      <label>超车风险 (Overtake)</label>
+                      <select id="lvSt_overtake_strategy" class="select-input">
+                        <option value="auto">🤖 游戏自动 (AI)</option>
+                        <option value="0">高风险超车 (High)</option>
+                        <option value="1">标准超车 (Medium)</option>
+                        <option value="2">低风险超车 (Low)</option>
+                      </select>
+                    </div>
+                    <div class="form-row">
+                      <label>防守策略 (Defence)</label>
+                      <select id="lvSt_defence_strategy" class="select-input">
+                        <option value="auto">🤖 游戏自动 (AI)</option>
+                        <option value="0">压车阻挡 (Hold Behind)</option>
+                        <option value="1">强硬防守 (Block)</option>
+                        <option value="2">守线防守 (Racing Line)</option>
+                      </select>
+                    </div>
+                    <div class="form-row">
+                      <label>避开脏空气 / 避路肩 / 让队友</label>
+                      <div class="inline-ctrl">
+                        <select id="lvSt_avoid_dirty_air" class="select-input" title="避开脏空气" style="padding:5px 4px;font-size:11.5px;">
+                          <option value="auto">脏空气:AI</option>
+                          <option value="1">避脏空气</option>
+                          <option value="0">不避</option>
+                        </select>
+                        <select id="lvSt_avoid_kerbs" class="select-input" title="避开路肩" style="padding:5px 4px;font-size:11.5px;">
+                          <option value="auto">路肩:AI</option>
+                          <option value="1">避路肩</option>
+                          <option value="0">不避</option>
+                        </select>
+                        <select id="lvSt_allow_teammate_past" class="select-input" title="允许让队友过" style="padding:5px 4px;font-size:11.5px;">
+                          <option value="auto">队友:AI</option>
+                          <option value="1">让队友过</option>
+                          <option value="0">不让</option>
+                        </select>
+                      </div>
+                    </div>
+                  </div>
+                  <div class="btn-row mt-8">
+                    <button class="btn btn-primary flex-1" onclick="lvApplyStrategy(null)">⚡ 应用策略到此车手</button>
+                    <button class="btn btn-amber" onclick="lvApplyStrategy('all_ai')">😈 应用到全部对手</button>
+                    <button class="btn btn-ghost" onclick="lvApplyStrategy('player')">⭐ 本队双车</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Live 20/22 Cars Real-Time Telemetry & Editing Table -->
+          <div class="card mt-16">
+            <div class="card-header">
+              <h3>📊 实时赛道全车手监控 · 油量 / 轮胎% / ERS / 实时排位改圈速 / 数值锁定</h3>
+              <div class="header-actions">
+                <button class="btn btn-sm btn-ghost" onclick="liveBatch('all_fresh_tyres')">🛞 全员立刻100%新胎</button>
+                <button class="btn btn-sm btn-primary" onclick="pollLiveState(false)">🔄 立即刷新</button>
+              </div>
+            </div>
+            <div class="card-body">
+              <div id="lvCarsEmpty" class="empty-box">
+                当前尚未检测到正在进行中的比赛内存（<code>ARaceSimManager</code>）。<br />
+                请先在 <strong>F1 Manager 2024</strong> 中进入任意一场 <b>练习赛 / 排位赛 / 冲刺赛 / 正赛</b>，界面将自动显示全场 20/22 位车手的实时数据！
+              </div>
+              <div class="table-wrap hidden" id="lvCarsWrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>名次</th>
+                      <th>车手 / 车队</th>
+                      <th>速度 / 状态</th>
+                      <th>实时油量 kg &amp; 🔒锁</th>
+                      <th>实时轮胎 % &amp; 🔒锁</th>
+                      <th>胎温 °C</th>
+                      <th>ERS % &amp; 🔒锁</th>
+                      <th>最快圈速 (排位实时改榜)</th>
+                      <th>立刻生效操作</th>
+                    </tr>
+                  </thead>
+                  <tbody id="lvCarsTbody"></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 1: RACE CONTROL & CRASH (SAVE FILE MODE) -->
+        <section class="tab-panel" id="tab-race-control">
+          <div class="mid-alert hidden" id="midSessionWarn1">
+            <div class="mid-alert-title">ℹ️ 当前加载的是「休赛期 / 非比赛中途存档」</div>
+            <div class="mid-alert-desc">
+              红旗、召唤安全车、让车手撞车、实时油量与轮胎磨损需要在<b>比赛/排位赛进行中</b>按 ESC 保存中途存档后操作。
+              （修改<b>排位成绩</b>、<b>赛前油量</b>、<b>资金</b>、<b>车手能力</b>、<b>赛历天气</b>与<b>安全车概率</b>现在即可直接使用！）
+            </div>
+          </div>
+
+          <div class="status-strip" id="rcStatusStrip">
+            <div class="metric-box">
+              <div class="metric-label">比赛阶段 / 圈数</div>
+              <div class="metric-val" id="rcStageLap">--</div>
+            </div>
+            <div class="metric-box">
+              <div class="metric-label">模拟时间 (SimTime)</div>
+              <div class="metric-val" id="rcSimTime">--</div>
+            </div>
+            <div class="metric-box">
+              <div class="metric-label">安全车状态</div>
+              <div class="metric-val" id="rcScState">--</div>
+            </div>
+            <div class="metric-box">
+              <div class="metric-label">当前赛会旗帜</div>
+              <div class="metric-val flag-tags" id="rcFlagTags"><span class="badge badge-green">绿旗正常</span></div>
+            </div>
+          </div>
+
+          <div class="grid-2">
+            <!-- Race Control Console -->
+            <div class="card">
+              <div class="card-header">
+                <h3>🚦 赛会控制中心 (红旗 / 安全车 / VSC)</h3>
+              </div>
+              <div class="card-body">
+                <div class="form-row">
+                  <label>关联事故车手 (用于赛会记录)</label>
+                  <select id="rcTargetCar" class="select-input"></select>
+                </div>
+                <div class="form-row-inline">
+                  <label class="checkbox-label">
+                    <input type="checkbox" id="rcScImmediate" />
+                    安全车立即进入赛道领跑 (取消勾选=从维修区平滑出动)
+                  </label>
+                </div>
+                <div class="form-grid-2">
+                  <div class="form-row">
+                    <label>安全车 / VSC 持续时长 (秒)</label>
+                    <input type="number" id="rcDuration" class="text-input" value="120" min="30" max="600" />
+                  </div>
+                  <div class="form-row">
+                    <label>红旗跳过等待时间 (秒)</label>
+                    <input type="number" id="rcRedSkip" class="text-input" value="600" min="60" max="1800" />
+                  </div>
+                </div>
+                <div class="action-grid">
+                  <button class="btn btn-red btn-lg" onclick="triggerRaceControl('red_flag')">🟥 立即触发红旗</button>
+                  <button class="btn btn-amber btn-lg" onclick="triggerRaceControl('safety_car')">🟨 召唤实体安全车 (SC)</button>
+                  <button class="btn btn-orange btn-lg" onclick="triggerRaceControl('vsc')">🟧 召唤虚拟安全车 (VSC)</button>
+                  <button class="btn btn-yellow" onclick="triggerRaceControl('double_yellow')">⚠️ 出示双黄旗</button>
+                  <button class="btn btn-ghost" onclick="triggerRaceControl('end_safety_car_this_lap')">🏁 安全车本圈撤回</button>
+                  <button class="btn btn-green" onclick="triggerRaceControl('green_flag')">🟩 清除旗帜 · 恢复绿旗</button>
+                </div>
+                <div class="sub-list" id="rcIncidentsList"></div>
+              </div>
+            </div>
+
+            <!-- Driver Crash & Fault Launcher -->
+            <div class="card">
+              <div class="card-header">
+                <h3>💥 指定车手撞车 / 事故 / 机械故障</h3>
+              </div>
+              <div class="card-body">
+                <div class="form-row">
+                  <label>选择目标车手</label>
+                  <select id="crashTargetCar" class="select-input"></select>
+                </div>
+                <div class="form-row">
+                  <label>事故类型 (ERacingIncident)</label>
+                  <select id="crashType" class="select-input">
+                    <option value="5">强制严重撞车 (DebugCrash · 推荐)</option>
+                    <option value="4">标准撞车事故 (Crash)</option>
+                    <option value="1">打滑失控旋转 (Spin)</option>
+                    <option value="2">严重刹车锁死 (Lockup)</option>
+                    <option value="3">冲出赛道 (Run Wide)</option>
+                    <option value="6">出弯外侧碰撞 (Corner Collision)</option>
+                    <option value="7">入弯内侧碰撞 (Corner Entry Collision)</option>
+                  </select>
+                </div>
+                <div class="form-row">
+                  <label>事故后联动赛会响应</label>
+                  <select id="crashCascade" class="select-input">
+                    <option value="none">交给游戏赛会自然判定</option>
+                    <option value="safety_car">同步强制召唤安全车 (SC)</option>
+                    <option value="red_flag">同步强制触发红旗 (Red Flag)</option>
+                    <option value="vsc">同步强制触发虚拟安全车 (VSC)</option>
+                  </select>
+                </div>
+                <div class="form-row-inline">
+                  <label class="checkbox-label">
+                    <input type="checkbox" id="crashAddDamage" checked />
+                    附加严重车损 (前翼/悬挂损毁)
+                  </label>
+                  <label class="checkbox-label">
+                    <input type="checkbox" id="crashImmediateDnf" />
+                    同时直接标记 DNF 退赛
+                  </label>
+                </div>
+                <div class="btn-row">
+                  <button class="btn btn-red btn-lg flex-1" id="btnForceCrash">💥 立即让该车手撞车</button>
+                  <button class="btn btn-green" id="btnClearCar">💚 清除事故/修复</button>
+                </div>
+
+                <hr class="divider" />
+                <div class="form-row">
+                  <label>或者注入机械故障 (爆缸 / ERS报废 / 变速箱故障)</label>
+                  <div class="input-action-row">
+                    <select id="faultType" class="select-input">
+                      <option value="6">引擎彻底爆缸 · 退赛 (EngineTotalFailure)</option>
+                      <option value="12">ERS 彻底报废 · 退赛 (ERSTotalFailure)</option>
+                      <option value="19">变速箱彻底报废 · 退赛 (GearboxTotalFailure)</option>
+                      <option value="1">引擎动力下降 (EnginePowerReduction)</option>
+                      <option value="3">引擎严重过热 (EngineTemperatureIncrease)</option>
+                      <option value="10">ERS 停机 (ERSShutdown)</option>
+                      <option value="14">变速箱加速变慢 (GearboxAccelerationReduction)</option>
+                    </select>
+                    <button class="btn btn-orange" id="btnInjectFault">🔧 注入故障</button>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="grid-2 mt-16">
+            <!-- Quick Batch Presets -->
+            <div class="card">
+              <div class="card-header">
+                <h3>⚡ 一键全场预设</h3>
+              </div>
+              <div class="card-body">
+                <div class="preset-grid">
+                  <button class="preset-btn preset-gold" onclick="applyBatch('player_god_mode')">
+                    <div class="preset-title">🛡️ 本队双车无敌状态</div>
+                    <div class="preset-desc">满油 110kg + 100%新胎95°C + 满ERS + 零车损 + 清罚时</div>
+                  </button>
+                  <button class="preset-btn preset-red" onclick="applyBatch('chaos_crash_sc')">
+                    <div class="preset-title">🌪️ 大混乱模式</div>
+                    <div class="preset-desc">领跑前两名对手强制撞车 + 立即召唤实体安全车</div>
+                  </button>
+                  <button class="preset-btn preset-amber" onclick="applyBatch('ai_empty_fuel')">
+                    <div class="preset-title">⛽ 对手全员极度亏油</div>
+                    <div class="preset-desc">所有对手赛车油量设为 0.5 kg，迫使节油或退赛</div>
+                  </button>
+                  <button class="preset-btn preset-orange" onclick="applyBatch('ai_worn_tyres')">
+                    <div class="preset-title">🔥 对手全员濒临爆胎</div>
+                    <div class="preset-desc">所有对手轮胎剩余降至 5% + 135°C 过热</div>
+                  </button>
+                  <button class="preset-btn preset-green" onclick="applyBatch('all_fresh_tyres')">
+                    <div class="preset-title">🛞 全场换上 100% 全新胎</div>
+                    <div class="preset-desc">所有赛车当前轮胎恢复 100% 耐久 + 95°C 最佳胎温</div>
+                  </button>
+                  <button class="preset-btn preset-blue" onclick="applyBatch('restore_all_tyre_sets')">
+                    <div class="preset-title">📦 本周末轮胎库存全部翻新</div>
+                    <div class="preset-desc">将轮胎分配表中的所有套件恢复 100% 新胎</div>
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <!-- Live Weather -->
+            <div class="card">
+              <div class="card-header">
+                <h3>🌦️ 实时比赛天气与赛道积水</h3>
+              </div>
+              <div class="card-body">
+                <div class="form-row">
+                  <label>天气状况</label>
+                  <select id="liveWeatherState" class="select-input">
+                    <option value="1">☀️ 晴朗 (Sunny)</option>
+                    <option value="2">⛅ 多云转晴 (PartlySunny)</option>
+                    <option value="4">☁️ 阴天 (Cloudy)</option>
+                    <option value="8">🌦️ 小雨 (LightRain)</option>
+                    <option value="16">🌧️ 中雨 (ModerateRain)</option>
+                    <option value="32">⛈️ 暴雨 (HeavyRain)</option>
+                  </select>
+                </div>
+                <div class="form-grid-3">
+                  <div class="form-row">
+                    <label>降雨强度 (0~1)</label>
+                    <input type="number" step="0.05" min="0" max="1" id="liveRain" class="text-input" value="0" />
+                  </div>
+                  <div class="form-row">
+                    <label>赛道积水 (mm)</label>
+                    <input type="number" step="0.2" min="0" max="10" id="liveWater" class="text-input" value="0" />
+                  </div>
+                  <div class="form-row">
+                    <label>赛道温度 (°C)</label>
+                    <input type="number" step="1" min="5" max="65" id="liveTrackTemp" class="text-input" value="34" />
+                  </div>
+                </div>
+                <div class="btn-row mt-8">
+                  <button class="btn btn-ghost" onclick="setWeatherPreset(1, 0, 0, 36, 25)">☀️ 一键干地晴天</button>
+                  <button class="btn btn-ghost" onclick="setWeatherPreset(8, 0.35, 1.5, 22, 18)">🌦️ 一键半雨胎湿地</button>
+                  <button class="btn btn-ghost" onclick="setWeatherPreset(32, 1.0, 5.5, 18, 15)">⛈️ 一键暴雨全雨胎</button>
+                  <button class="btn btn-primary" id="btnApplyLiveWeather">应用实时天气</button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 2: FUEL, TYRES & CAR TELEMETRY -->
+        <section class="tab-panel" id="tab-cars-telemetry">
+          <div class="card">
+            <div class="card-header">
+              <h3>⛽ 实时比赛车辆监控 · 油量 / 轮胎百分比 / ERS / 车损</h3>
+              <div class="header-actions">
+                <button class="btn btn-sm btn-green" onclick="applyBatch('player_god_mode')">🛡️ 本队一键满油+满胎</button>
+                <button class="btn btn-sm btn-ghost" onclick="applyBatch('all_fresh_tyres')">🛞 全员100%新胎</button>
+              </div>
+            </div>
+            <div class="card-body">
+              <div id="liveCarsEmpty" class="empty-box hidden">
+                当前存档未处于比赛中途状态（<code>Save_RaceSimCars</code> 为空）。<br />
+                在比赛中进行「中途保存」后刷新本页，即可在此实时调整全场 20/22 位车手的油量、四轮轮胎百分比、胎温、ERS 和部件损毁。<br />
+                下方「赛前车库配置」即使在比赛开始前也可以直接修改！
+              </div>
+              <div class="table-wrap" id="liveCarsWrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>名次</th>
+                      <th>车手 / 车队</th>
+                      <th>状态</th>
+                      <th>油量 (kg)</th>
+                      <th>轮胎配方 &amp; 剩余%</th>
+                      <th>胎温 °C</th>
+                      <th>ERS %</th>
+                      <th>罚时</th>
+                      <th>快捷操作</th>
+                    </tr>
+                  </thead>
+                  <tbody id="liveCarsTbody"></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+
+          <div class="card mt-16">
+            <div class="card-header">
+              <h3>🔧 赛前车库配置 (Save_CarConfig · 非中途存档也可改)</h3>
+            </div>
+            <div class="card-body">
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>车手 / 车队</th>
+                      <th>发车设定油量 (kg)</th>
+                      <th>车手信心 (%)</th>
+                      <th>设定胎型</th>
+                      <th>赛道熟悉度</th>
+                      <th>操作</th>
+                    </tr>
+                  </thead>
+                  <tbody id="preConfigTbody"></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 3: QUALIFYING RESULTS & STARTING GRID -->
+        <section class="tab-panel" id="tab-qualifying">
+          <div class="card">
+            <div class="card-header">
+              <h3>⏱️ 排位成绩编辑器 (Races_QualifyingResults)</h3>
+            </div>
+            <div class="card-body">
+              <div class="quali-toolbar">
+                <div class="form-row">
+                  <label>选择分站</label>
+                  <select id="qualiRaceSelect" class="select-input"></select>
+                </div>
+                <div class="form-row">
+                  <label>排位类型</label>
+                  <select id="qualiSprintSelect" class="select-input">
+                    <option value="0">正赛排位赛 (Qualifying)</option>
+                    <option value="1">冲刺排位赛 (Sprint Shootout)</option>
+                  </select>
+                </div>
+                <div class="form-row">
+                  <label>排位阶段</label>
+                  <select id="qualiStageSelect" class="select-input">
+                    <option value="3">Q3 / SQ3 (前10发车顺位)</option>
+                    <option value="2">Q2 / SQ2 (前15/16名)</option>
+                    <option value="1">Q1 / SQ1 (全场车手)</option>
+                  </select>
+                </div>
+                <div class="form-row toolbar-btn">
+                  <button class="btn btn-primary" id="btnSaveQuali">✅ 保存本节排位成绩</button>
+                </div>
+              </div>
+
+              <div class="pole-bar">
+                <span>🏆 一键杆位：</span>
+                <select id="poleDriverSelect" class="select-input"></select>
+                <button class="btn btn-amber" id="btnSetPole">设为杆位 P1 (自动同步 Q1/Q2/Q3)</button>
+              </div>
+
+              <div id="qualiEmpty" class="empty-box hidden">该分站该阶段尚无排位成绩记录。请切换其他已完成或进行中的分站/阶段。</div>
+              <div class="table-wrap" id="qualiTableWrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>顺位</th>
+                      <th>调整顺序</th>
+                      <th>车手 / 车队</th>
+                      <th>最快圈速 (分:秒.毫秒)</th>
+                      <th>DNF</th>
+                      <th>罚退位次</th>
+                    </tr>
+                  </thead>
+                  <tbody id="qualiTbody"></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+
+          <div class="grid-2 mt-16">
+            <!-- Mid-Qualifying Live Laps -->
+            <div class="card">
+              <div class="card-header">
+                <h3>⚡ 排位赛中途实时圈速 (Save_TimingManager_Laps)</h3>
+              </div>
+              <div class="card-body">
+                <div id="midLapsEmpty" class="empty-box">当前存档无排位赛中途圈速记录（在 Q1/Q2/Q3 进行中途保存后此处会显示实时榜单）。</div>
+                <div class="table-wrap hidden" id="midLapsWrap">
+                  <table class="data-table">
+                    <thead>
+                      <tr>
+                        <th>实时名次</th>
+                        <th>车手</th>
+                        <th>最快圈速</th>
+                        <th>操作</th>
+                      </tr>
+                    </thead>
+                    <tbody id="midLapsTbody"></tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+
+            <!-- Grid Penalties Manager -->
+            <div class="card">
+              <div class="card-header">
+                <h3>🚫 发车罚退 &amp; 维修区起步管理</h3>
+                <button class="btn btn-sm btn-green" id="btnClearAllPenalties">清空所有罚退</button>
+              </div>
+              <div class="card-body">
+                <div class="form-grid-3">
+                  <div class="form-row">
+                    <label>目标车手</label>
+                    <select id="penDriverSelect" class="select-input"></select>
+                  </div>
+                  <div class="form-row">
+                    <label>处罚类型</label>
+                    <select id="penReasonSelect" class="select-input"></select>
+                  </div>
+                  <div class="form-row toolbar-btn">
+                    <button class="btn btn-red" id="btnAddPenalty">添加罚退</button>
+                  </div>
+                </div>
+                <div class="form-row-inline mb-8">
+                  <label class="checkbox-label"><input type="checkbox" id="penPitLane" /> 强制维修区起步 (Pit Lane Start)</label>
+                  <label class="checkbox-label"><input type="checkbox" id="penSprint" /> 应用于冲刺赛</label>
+                </div>
+                <div id="penaltiesList"></div>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 4: CAREER EXTRAS -->
+        <section class="tab-panel" id="tab-career">
+          <div class="grid-2">
+            <!-- Team Balance -->
+            <div class="card">
+              <div class="card-header">
+                <h3>💰 车队资金余额</h3>
+              </div>
+              <div class="card-body">
+                <div class="table-wrap">
+                  <table class="data-table">
+                    <thead>
+                      <tr><th>车队</th><th>当前资金 ($)</th><th>快捷修改</th></tr>
+                    </thead>
+                    <tbody id="teamsBalanceTbody"></tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+
+            <!-- Parts Repair -->
+            <div class="card">
+              <div class="card-header">
+                <h3>⚙️ 动力单元与气动部件耐久</h3>
+              </div>
+              <div class="card-body">
+                <div class="btn-row mb-12">
+                  <button class="btn btn-green" id="btnRepairPlayerParts">🔧 修复本队全部部件至 100%</button>
+                  <button class="btn btn-ghost" id="btnRepairAllParts">修复全联盟部件至 100%</button>
+                </div>
+                <div class="table-wrap">
+                  <table class="data-table">
+                    <thead>
+                      <tr><th>赛车</th><th>部件类型</th><th>当前耐久</th></tr>
+                    </thead>
+                    <tbody id="playerPartsTbody"></tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Driver 9-Stat Editor -->
+          <div class="card mt-16">
+            <div class="card-header">
+              <h3>🌟 车手能力值编辑器 (9 项核心属性)</h3>
+              <div class="header-actions">
+                <select id="statDriverSelect" class="select-input"></select>
+                <button class="btn btn-sm btn-amber" id="btnMaxDriverStats">✨ 全部拉满 99</button>
+                <button class="btn btn-sm btn-primary" id="btnSaveDriverStats">保存车手属性</button>
+              </div>
+            </div>
+            <div class="card-body">
+              <div class="stats-grid" id="driverStatsGrid"></div>
+              <div class="form-grid-2 mt-12">
+                <div class="form-row">
+                  <label>未分配经验点 (UnspentXP)</label>
+                  <input type="number" id="drvUnspentXp" class="text-input" min="0" max="99999" />
+                </div>
+                <div class="form-row">
+                  <label>车手心态 (Mentality)</label>
+                  <select id="drvMentality" class="select-input">
+                    <option value="0">0 - 极度乐观 (Optimistic)</option>
+                    <option value="1">1 - 积极 (Positive)</option>
+                    <option value="2">2 - 中性 (Neutral)</option>
+                    <option value="3">3 - 消极 (Negative)</option>
+                    <option value="4">4 - 悲观 (Pessimistic)</option>
+                  </select>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Calendar Weather & Safety Car Chance -->
+          <div class="card mt-16">
+            <div class="card-header">
+              <h3>📅 本赛季赛历天气 &amp; 赛道安全车出动概率</h3>
+            </div>
+            <div class="card-body">
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr>
+                      <th>分站赛道</th>
+                      <th>状态</th>
+                      <th>练习赛天气</th>
+                      <th>排位赛天气</th>
+                      <th>正赛天气</th>
+                      <th>正赛气温°C</th>
+                      <th>安全车概率%</th>
+                      <th>操作</th>
+                    </tr>
+                  </thead>
+                  <tbody id="calendarTbody"></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 5: BACKUPS -->
+        <section class="tab-panel" id="tab-backups">
+          <div class="card">
+            <div class="card-header">
+              <h3>🛡️ 自动备份管理</h3>
+              <button class="btn btn-sm btn-ghost" id="btnRefreshBackups">刷新备份列表</button>
+            </div>
+            <div class="card-body">
+              <p class="muted mb-12">每次点击「写入存档」前都会自动将原存档备份到 <code id="backupDirLabel">backups/</code> 目录，随时可一键无损还原。</p>
+              <div class="table-wrap">
+                <table class="data-table">
+                  <thead>
+                    <tr><th>备份文件名</th><th>创建时间</th><th>大小</th><th>操作</th></tr>
+                  </thead>
+                  <tbody id="backupsTbody"></tbody>
+                </table>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- TAB 6: SQL CONSOLE -->
+        <section class="tab-panel" id="tab-sql">
+          <div class="sql-layout">
+            <div class="card sql-tables-card">
+              <div class="card-header">
+                <h3>数据表 (317)</h3>
+              </div>
+              <div class="card-body">
+                <input type="text" id="sqlTableFilter" class="text-input mb-8" placeholder="筛选表名 (如 Save_Race...)" />
+                <div class="sql-table-list" id="sqlTableList"></div>
+              </div>
+            </div>
+            <div class="card sql-editor-card">
+              <div class="card-header">
+                <h3>🛠️ SQLite 交互终端</h3>
+                <button class="btn btn-sm btn-primary" id="btnRunSql">▶ 执行 SQL</button>
+              </div>
+              <div class="card-body">
+                <textarea id="sqlInput" class="sql-textarea" rows="5" placeholder="输入 SQL 查询或更新语句，例如：SELECT * FROM Save_RaceSimCars LIMIT 22;"></textarea>
+                <div id="sqlOutput" class="sql-output mt-12"></div>
+              </div>
+            </div>
+          </div>
+        </section>
+      </main>
+    </div>
+  </div>
+
+  <!-- Detail Modal for Per-Car 4-Wheel Tyres & Aero Damage -->
+  <div class="modal-backdrop hidden" id="carModal">
+    <div class="modal-box">
+      <div class="modal-header">
+        <h3 id="carModalTitle">精细车辆编辑</h3>
+        <button class="btn btn-sm btn-ghost" onclick="closeCarModal()">✕</button>
+      </div>
+      <div class="modal-body">
+        <input type="hidden" id="cmCarIndex" />
+        <div class="form-grid-2">
+          <div class="form-row"><label>油量 (kg)</label><input type="number" step="0.5" min="0" max="115" id="cmFuel" class="text-input" /></div>
+          <div class="form-row"><label>ERS 电量 (%)</label><input type="number" step="1" min="0" max="100" id="cmErs" class="text-input" /></div>
+        </div>
+        <div class="section-sub">四条轮胎独立剩余百分比 (0~100%) &amp; 胎温</div>
+        <div class="form-grid-5">
+          <div class="form-row"><label>左前 FL%</label><input type="number" step="1" min="0" max="100" id="cmFl" class="text-input" /></div>
+          <div class="form-row"><label>右前 FR%</label><input type="number" step="1" min="0" max="100" id="cmFr" class="text-input" /></div>
+          <div class="form-row"><label>左后 RL%</label><input type="number" step="1" min="0" max="100" id="cmRl" class="text-input" /></div>
+          <div class="form-row"><label>右后 RR%</label><input type="number" step="1" min="0" max="100" id="cmRr" class="text-input" /></div>
+          <div class="form-row"><label>胎温 °C</label><input type="number" step="1" min="20" max="160" id="cmTemp" class="text-input" /></div>
+        </div>
+        <div class="section-sub">车辆部件损伤等级 (0=完好 · 1=轻损 · 2=重损 · 3=损毁)</div>
+        <div class="form-grid-3">
+          <div class="form-row"><label>前翼 FrontWing</label><select id="cmDmgFW" class="select-input dmg-sel"></select></div>
+          <div class="form-row"><label>后翼 RearWing</label><select id="cmDmgRW" class="select-input dmg-sel"></select></div>
+          <div class="form-row"><label>底盘 Body</label><select id="cmDmgBody" class="select-input dmg-sel"></select></div>
+          <div class="form-row"><label>侧箱 SidePods</label><select id="cmDmgSP" class="select-input dmg-sel"></select></div>
+          <div class="form-row"><label>底板 Floor</label><select id="cmDmgFloor" class="select-input dmg-sel"></select></div>
+          <div class="form-row"><label>悬挂 Suspension</label><select id="cmDmgSusp" class="select-input dmg-sel"></select></div>
+        </div>
+        <div class="form-grid-2 mt-8">
+          <div class="form-row"><label>时间罚时 (秒)</label><input type="number" step="5" min="0" max="120" id="cmPenalty" class="text-input" /></div>
+          <div class="form-row"><label>名次 (RacePosition)</label><input type="number" step="1" min="1" max="22" id="cmPos" class="text-input" /></div>
+        </div>
+      </div>
+      <div class="modal-footer">
+        <button class="btn btn-red" id="cmQuickCrash">💥 立刻让其撞车</button>
+        <button class="btn btn-green" id="cmQuickRepair">💚 全车修复完好</button>
+        <button class="btn btn-primary" id="cmSaveBtn">应用修改</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Toast Container -->
+  <div class="toast-container" id="toastContainer"></div>
+
+  <script src="/static/i18n.js"></script>
+  <script src="/static/app.js"></script>
+</body>
+</html>
