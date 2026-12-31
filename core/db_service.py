@@ -1368,29 +1368,183 @@ class TrainerService:
         return {"ok": True, "message": msg}
 
     # ------------------------------------------------------------------
-    # Career & Extras: Finance, Driver Stats, Parts Repair, Calendar Weather
+    # Career & Extras: Finance, Driver Stats & Cloning, Parts Repair, Calendar
     # ------------------------------------------------------------------
+    DRIVER_PRESETS: Dict[str, Dict[str, Any]] = {
+        "2026_rookie_star": {
+            "zh": "2026 主力新星 (~86)",
+            "en": "2026 Star Seat (~86 OVR)",
+            "stats": {2: 86, 3: 85, 4: 89, 5: 84, 6: 85, 7: 83, 8: 87, 9: 88, 10: 85},
+            "improvability": 95,
+            "aggression": 58,
+            "marketability": 82,
+            "has_super_license": 1,
+        },
+        "2026_wdc_contender": {
+            "zh": "2026 争冠顶级 (~91)",
+            "en": "2026 Title Contender (~91 OVR)",
+            "stats": {2: 92, 3: 91, 4: 92, 5: 90, 6: 90, 7: 89, 8: 91, 9: 93, 10: 89},
+            "improvability": 95,
+            "aggression": 62,
+            "marketability": 90,
+            "has_super_license": 1,
+        },
+        "legend_99": {
+            "zh": "传奇全满 99",
+            "en": "Legend All 99",
+            "stats": {sid: 99 for sid in range(2, 11)},
+            "improvability": 100,
+            "aggression": 65,
+            "marketability": 99,
+            "has_super_license": 1,
+            "mentality_opinion": 0,
+        },
+    }
+
+    _MENTALITY_SCORE_BY_OPINION = {0: 96, 1: 78, 2: 50, 3: 22, 4: 5}
+
+    def _clean_team_label(self, team_id: Optional[int], team_name: Optional[str], loc_key: Optional[str], is_custom: int) -> Tuple[str, str, str]:
+        if not team_id:
+            return ("自由车手 / 无合约", "Free Agent", "#64748b")
+        if is_custom:
+            cname = clean_loc_text(loc_key) or (team_name or f"Custom Team #{team_id}")
+            return (f"{cname} (自定义)", f"{cname} (Custom)", "#d4af37")
+        if team_id in TEAM_META:
+            tm = TEAM_META[team_id]
+            return (tm["label"], tm.get("label_en", tm["label"]), tm["color"])
+        raw = str(loc_key or team_name or f"Team #{team_id}")
+        # Decode keys like [TeamName_F2_PremaRacing] -> Prema Racing
+        m = re.match(r"\[TeamName_F\d+_([^\]]+)\]", raw)
+        if m:
+            pretty = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", m.group(1))
+            return (pretty, pretty, "#60a5fa")
+        pretty = clean_loc_text(raw) or f"Team #{team_id}"
+        return (pretty, pretty, "#60a5fa")
+
+    def get_all_drivers_with_stats(self) -> List[Dict[str, Any]]:
+        """Return ALL drivers in Staff_DriverData (F1, F2, F3, Affiliates & Free Agents)
+        so users can edit or clone abilities between ANY two drivers (e.g. Kimi Antonelli & Max Verstappen)."""
+        player = self.conn.execute("SELECT TeamID FROM Player LIMIT 1").fetchone()
+        player_team_id = int(player["TeamID"]) if player else 1
+
+        stat_rows = self.conn.execute(
+            "SELECT StaffID, StatID, Val FROM Staff_PerformanceStats WHERE StatID BETWEEN 2 AND 10"
+        ).fetchall()
+        stats_by_staff: Dict[int, Dict[int, int]] = {}
+        for r in stat_rows:
+            stats_by_staff.setdefault(int(r["StaffID"]), {})[int(r["StatID"])] = int(r["Val"])
+
+        state_map = {
+            int(r["StaffID"]): dict(r)
+            for r in self.conn.execute("SELECT StaffID, UnspentXP, Mentality, MentalityOpinion FROM Staff_State")
+        }
+
+        rows = self.conn.execute(
+            """
+            SELECT d.StaffID, d.DriverCode, d.Improvability, d.Aggression, d.Marketability,
+                   d.HasSuperLicense, d.LastKnownDriverNumber, d.AssignedCarNumber,
+                   b.FirstName, b.LastName, b.DOB_ISO,
+                   g.Retired,
+                   ct.TeamID, ct.PosInTeam,
+                   t.Formula, t.TeamName, t.TeamNameLocKey, t.IsCustomTeam
+            FROM Staff_DriverData d
+            JOIN Staff_BasicData b ON b.StaffID = d.StaffID
+            LEFT JOIN Staff_GameData g ON g.StaffID = d.StaffID
+            LEFT JOIN Staff_Contracts ct ON ct.StaffID = d.StaffID AND ct.ContractType = 0
+            LEFT JOIN Teams t ON t.TeamID = ct.TeamID
+            ORDER BY d.StaffID ASC
+            """
+        ).fetchall()
+
+        seen: set[int] = set()
+        out: List[Dict[str, Any]] = []
+        for r in rows:
+            sid = int(r["StaffID"])
+            if sid in seen:
+                continue
+            seen.add(sid)
+            if r["Retired"]:
+                continue
+
+            fn = clean_loc_text(r["FirstName"])
+            ln = clean_loc_text(r["LastName"])
+            name = f"{fn} {ln}".strip() or f"Driver #{sid}"
+            code = clean_loc_text(r["DriverCode"]) or (ln[:3].upper() if ln else f"D{sid}")
+            tid = int(r["TeamID"]) if r["TeamID"] is not None else 0
+            pos = int(r["PosInTeam"]) if r["PosInTeam"] is not None else 0
+            formula = int(r["Formula"]) if r["Formula"] is not None else 0
+            is_player = bool(tid and tid == player_team_id)
+
+            if formula == 1 and pos in (1, 2):
+                series = "F1"
+                sort_bucket = 0 if is_player else 1
+            elif formula == 1 and pos >= 3:
+                series = "F1-Aff"
+                sort_bucket = 2
+            elif formula == 2:
+                series = "F2"
+                sort_bucket = 3
+            elif formula == 3:
+                series = "F3"
+                sort_bucket = 4
+            else:
+                series = "Free"
+                sort_bucket = 5
+
+            t_zh, t_en, t_col = self._clean_team_label(
+                tid if tid else None,
+                r["TeamName"],
+                r["TeamNameLocKey"],
+                int(r["IsCustomTeam"] or 0),
+            )
+            smap = stats_by_staff.get(sid, {})
+            stats_dict = {str(st_id): smap.get(st_id, 65) for st_id, _, _ in DRIVER_STATS}
+            overall = round(sum(stats_dict.values()) / len(DRIVER_STATS), 1)
+
+            st = state_map.get(sid, {})
+            ment_score = int(st.get("Mentality", 50) if st.get("Mentality") is not None else 50)
+            ment_op = int(st.get("MentalityOpinion", 2) if st.get("MentalityOpinion") is not None else 2)
+
+            out.append({
+                "staff_id": sid,
+                "name": name,
+                "code": code,
+                "dob": str(r["DOB_ISO"] or ""),
+                "car_number": int(r["LastKnownDriverNumber"] or r["AssignedCarNumber"] or 0),
+                "team_id": tid,
+                "team_name": t_zh,
+                "team_name_en": t_en,
+                "team_color": t_col,
+                "is_player": is_player,
+                "pos_in_team": pos,
+                "formula": formula,
+                "series": series,
+                "stats": stats_dict,
+                "overall": overall,
+                "improvability": int(r["Improvability"] or 0),
+                "aggression": int(r["Aggression"] or 50),
+                "marketability": int(r["Marketability"] or 50),
+                "has_super_license": bool(r["HasSuperLicense"]),
+                "unspent_xp": int(st.get("UnspentXP", 0) or 0),
+                "mentality": ment_score,
+                "mentality_opinion": ment_op,
+                "_sort": (sort_bucket, -overall, name.lower()),
+            })
+
+        out.sort(key=lambda d: d["_sort"])
+        for d in out:
+            d.pop("_sort", None)
+        return out
+
     def get_career_data(self) -> Dict[str, Any]:
         teams = self.get_f1_teams()
         bal_map = {int(r["TeamID"]): int(r["Balance"]) for r in self.conn.execute("SELECT TeamID, Balance FROM Finance_TeamBalance")}
         for t in teams:
             t["balance"] = bal_map.get(t["team_id"], 0)
 
-        # Drivers + 9 stats + mentality
-        drivers = self.get_active_f1_drivers()
-        stat_rows = self.conn.execute("SELECT StaffID, StatID, Val FROM Staff_PerformanceStats WHERE StatID BETWEEN 2 AND 10").fetchall()
-        stats_by_staff: Dict[int, Dict[int, int]] = {}
-        for r in stat_rows:
-            stats_by_staff.setdefault(int(r["StaffID"]), {})[int(r["StatID"])] = int(r["Val"])
-        state_map = {int(r["StaffID"]): dict(r) for r in self.conn.execute("SELECT StaffID, UnspentXP, Mentality FROM Staff_State")}
-
-        for d in drivers:
-            smap = stats_by_staff.get(d["staff_id"], {})
-            d["stats"] = {str(sid): smap.get(sid, 75) for sid, _, _ in DRIVER_STATS}
-            d["overall"] = round(sum(smap.get(sid, 75) for sid, _, _ in DRIVER_STATS) / len(DRIVER_STATS), 1)
-            st = state_map.get(d["staff_id"], {})
-            d["unspent_xp"] = int(st.get("UnspentXP", 0) or 0)
-            d["mentality"] = int(st.get("Mentality", 2) or 2)
+        # ALL drivers in save DB (F1 + F2 + F3 + Affiliates + Free Agents, e.g. Kimi Antonelli!)
+        all_drivers = self.get_all_drivers_with_stats()
+        f1_drivers = [d for d in all_drivers if d["series"] == "F1"]
 
         # Current season calendar + track safety car chances
         cur_season = int(self.conn.execute("SELECT CurrentSeason FROM Player_State LIMIT 1").fetchone()[0])
@@ -1449,8 +1603,12 @@ class TrainerService:
 
         return {
             "teams": teams,
-            "drivers": drivers,
+            "drivers": f1_drivers,
+            "all_drivers": all_drivers,
             "driver_stat_defs": [{"id": sid, "en": en, "zh": zh} for sid, en, zh in DRIVER_STATS],
+            "driver_presets": [
+                {"id": k, "zh": v["zh"], "en": v["en"]} for k, v in self.DRIVER_PRESETS.items()
+            ],
             "calendar": calendar,
             "player_parts": parts,
             "weather_states": [{"value": k, "en": v[0], "zh": v[1], "rain": v[2]} for k, v in WEATHER_STATES.items()],
@@ -1464,20 +1622,216 @@ class TrainerService:
         self._mark_dirty()
         return {"ok": True, "message": f"已修改车队余额为 ${int(balance):,}！"}
 
-    def update_driver_stats(self, staff_id: int, stats: Dict[str, int], unspent_xp: Optional[int] = None, mentality: Optional[int] = None) -> Dict[str, Any]:
-        for sid_str, val in stats.items():
-            sid = int(sid_str)
+    def _get_driver_display_name(self, staff_id: int) -> str:
+        r = self.conn.execute(
+            "SELECT FirstName, LastName FROM Staff_BasicData WHERE StaffID = ?",
+            (int(staff_id),),
+        ).fetchone()
+        if not r:
+            return f"Driver #{staff_id}"
+        return f"{clean_loc_text(r['FirstName'])} {clean_loc_text(r['LastName'])}".strip() or f"Driver #{staff_id}"
+
+    def update_driver_stats(
+        self,
+        staff_id: int,
+        stats: Dict[str, int],
+        unspent_xp: Optional[int] = None,
+        mentality: Optional[int] = None,
+        mentality_opinion: Optional[int] = None,
+        improvability: Optional[int] = None,
+        aggression: Optional[int] = None,
+        marketability: Optional[int] = None,
+        has_super_license: Optional[bool] = None,
+    ) -> Dict[str, Any]:
+        sid_int = int(staff_id)
+        for st_str, val in (stats or {}).items():
+            st_id = int(st_str)
             clamped = max(1, min(100, int(val)))
             self.conn.execute(
                 "INSERT OR REPLACE INTO Staff_PerformanceStats (StaffID, StatID, Val, Max) VALUES (?, ?, ?, 100)",
-                (int(staff_id), sid, clamped),
+                (sid_int, st_id, clamped),
             )
+
         if unspent_xp is not None:
-            self.conn.execute("UPDATE Staff_State SET UnspentXP = ? WHERE StaffID = ?", (max(0, int(unspent_xp)), int(staff_id)))
-        if mentality is not None:
-            self.conn.execute("UPDATE Staff_State SET Mentality = ? WHERE StaffID = ?", (max(0, min(4, int(mentality))), int(staff_id)))
+            self.conn.execute(
+                "UPDATE Staff_State SET UnspentXP = ? WHERE StaffID = ?",
+                (max(0, int(unspent_xp)), sid_int),
+            )
+
+        # Backwards-compatible handling: legacy callers passed 0..4 as `mentality`
+        op = mentality_opinion
+        score = mentality
+        if op is None and score is not None and 0 <= int(score) <= 4:
+            op = int(score)
+            score = self._MENTALITY_SCORE_BY_OPINION[op]
+        if op is not None:
+            op = max(0, min(4, int(op)))
+            if score is None:
+                score = self._MENTALITY_SCORE_BY_OPINION[op]
+            self.conn.execute(
+                "UPDATE Staff_State SET MentalityOpinion = ?, Mentality = ? WHERE StaffID = ?",
+                (op, max(0, min(100, int(score))), sid_int),
+            )
+        elif score is not None:
+            self.conn.execute(
+                "UPDATE Staff_State SET Mentality = ? WHERE StaffID = ?",
+                (max(0, min(100, int(score))), sid_int),
+            )
+
+        # Extended Staff_DriverData profile fields
+        drv_updates: List[str] = []
+        drv_params: List[Any] = []
+        if improvability is not None:
+            drv_updates.append("Improvability = ?")
+            drv_params.append(max(0, min(100, int(improvability))))
+        if aggression is not None:
+            drv_updates.append("Aggression = ?")
+            drv_params.append(max(0, min(100, int(aggression))))
+        if marketability is not None:
+            drv_updates.append("Marketability = ?")
+            drv_params.append(max(0, min(100, int(marketability))))
+        if has_super_license is not None:
+            drv_updates.append("HasSuperLicense = ?")
+            drv_params.append(1 if bool(has_super_license) else 0)
+            if bool(has_super_license):
+                drv_updates.append("HasRacedEnoughToJoinF1 = 1")
+        if drv_updates:
+            drv_params.append(sid_int)
+            self.conn.execute(
+                f"UPDATE Staff_DriverData SET {', '.join(drv_updates)} WHERE StaffID = ?",
+                drv_params,
+            )
+
         self._mark_dirty()
-        return {"ok": True, "message": "已更新车手能力值与状态！"}
+        name = self._get_driver_display_name(sid_int)
+        vals = [
+            int(r[0])
+            for r in self.conn.execute(
+                "SELECT Val FROM Staff_PerformanceStats WHERE StaffID = ? AND StatID BETWEEN 2 AND 10",
+                (sid_int,),
+            )
+        ]
+        ovr = round(sum(vals) / len(vals), 1) if vals else 0.0
+        return {"ok": True, "overall": ovr, "message": f"✅ 已更新 {name} 的能力值与档案（新综评 {ovr:.1f}）！"}
+
+    def copy_driver_abilities(
+        self,
+        source_staff_id: int,
+        target_staff_id: int,
+        copy_stats: bool = True,
+        copy_growth: bool = True,
+        copy_mentality: bool = False,
+        delta: int = 0,
+    ) -> Dict[str, Any]:
+        """Copy abilities from one driver (e.g. Max Verstappen) onto another driver (e.g. Kimi Antonelli)."""
+        src_id = int(source_staff_id)
+        tgt_id = int(target_staff_id)
+        if src_id == tgt_id:
+            raise ValueError("源车手和目标车手不能是同一个人。")
+
+        src_drv = self.conn.execute(
+            "SELECT Improvability, Aggression, Marketability, HasSuperLicense FROM Staff_DriverData WHERE StaffID = ?",
+            (src_id,),
+        ).fetchone()
+        tgt_drv = self.conn.execute(
+            "SELECT StaffID FROM Staff_DriverData WHERE StaffID = ?",
+            (tgt_id,),
+        ).fetchone()
+        if not src_drv or not tgt_drv:
+            raise ValueError("未在存档中找到指定的源车手或目标车手。")
+
+        delta_i = max(-50, min(50, int(delta or 0)))
+        copied_parts: List[str] = []
+
+        if copy_stats:
+            src_stats = self.conn.execute(
+                "SELECT StatID, Val, Max FROM Staff_PerformanceStats WHERE StaffID = ? AND StatID BETWEEN 2 AND 10",
+                (src_id,),
+            ).fetchall()
+            if not src_stats:
+                raise ValueError("源车手在 Staff_PerformanceStats 中无能力记录。")
+            for r in src_stats:
+                new_val = max(1, min(100, int(r["Val"]) + delta_i))
+                max_val = max(100, int(r["Max"] or 100))
+                self.conn.execute(
+                    "INSERT OR REPLACE INTO Staff_PerformanceStats (StaffID, StatID, Val, Max) VALUES (?, ?, ?, ?)",
+                    (tgt_id, int(r["StatID"]), new_val, max_val),
+                )
+            copied_parts.append("9项核心能力" + (f"({delta_i:+d})" if delta_i else ""))
+
+        if copy_growth:
+            self.conn.execute(
+                """
+                UPDATE Staff_DriverData
+                SET Improvability = ?, Aggression = ?, Marketability = ?, HasSuperLicense = ?
+                WHERE StaffID = ?
+                """,
+                (
+                    int(src_drv["Improvability"]),
+                    int(src_drv["Aggression"]),
+                    int(src_drv["Marketability"]),
+                    int(src_drv["HasSuperLicense"]),
+                    tgt_id,
+                ),
+            )
+            copied_parts.append("成长潜力/激进度/商业值")
+
+        if copy_mentality:
+            src_st = self.conn.execute(
+                "SELECT UnspentXP, Mentality, MentalityOpinion FROM Staff_State WHERE StaffID = ?",
+                (src_id,),
+            ).fetchone()
+            if src_st:
+                self.conn.execute(
+                    "UPDATE Staff_State SET UnspentXP = ?, Mentality = ?, MentalityOpinion = ? WHERE StaffID = ?",
+                    (int(src_st["UnspentXP"] or 0), int(src_st["Mentality"] or 50), int(src_st["MentalityOpinion"] or 2), tgt_id),
+                )
+                copied_parts.append("心态与经验点")
+
+        if not copied_parts:
+            raise ValueError("请至少勾选一项要复制的属性。")
+
+        self._mark_dirty()
+        src_name = self._get_driver_display_name(src_id)
+        tgt_name = self._get_driver_display_name(tgt_id)
+        vals = [
+            int(r[0])
+            for r in self.conn.execute(
+                "SELECT Val FROM Staff_PerformanceStats WHERE StaffID = ? AND StatID BETWEEN 2 AND 10",
+                (tgt_id,),
+            )
+        ]
+        ovr = round(sum(vals) / len(vals), 1) if vals else 0.0
+        return {
+            "ok": True,
+            "overall": ovr,
+            "message": f"🧬 已将 {src_name} 的【{' + '.join(copied_parts)}】复制给 {tgt_name}（新综评 {ovr:.1f}）！",
+        }
+
+    def apply_driver_preset(self, staff_id: int, preset: str) -> Dict[str, Any]:
+        """Apply a one-click rating preset (e.g. 2026 Star Seat / Title Contender / +5 / +10 / All 99)."""
+        sid_int = int(staff_id)
+        if preset in ("boost_plus5", "boost_plus10"):
+            delta = 5 if preset == "boost_plus5" else 10
+            rows = self.conn.execute(
+                "SELECT StatID, Val FROM Staff_PerformanceStats WHERE StaffID = ? AND StatID BETWEEN 2 AND 10",
+                (sid_int,),
+            ).fetchall()
+            new_stats = {str(int(r["StatID"])): min(100, int(r["Val"]) + delta) for r in rows}
+            return self.update_driver_stats(sid_int, new_stats)
+
+        spec = self.DRIVER_PRESETS.get(preset)
+        if not spec:
+            raise ValueError(f"未知的车手预设模板: {preset}")
+        return self.update_driver_stats(
+            sid_int,
+            stats={str(k): v for k, v in spec["stats"].items()},
+            improvability=spec.get("improvability"),
+            aggression=spec.get("aggression"),
+            marketability=spec.get("marketability"),
+            has_super_license=bool(spec.get("has_super_license", 1)),
+            mentality_opinion=spec.get("mentality_opinion"),
+        )
 
     def repair_team_parts(self, team_id: Optional[int] = None, condition_pct: float = 100.0) -> Dict[str, Any]:
         cond = max(0.0, min(1.0, float(condition_pct) / 100.0))

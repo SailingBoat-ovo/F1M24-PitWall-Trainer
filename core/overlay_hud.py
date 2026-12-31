@@ -319,8 +319,10 @@ class InGameOverlayHUD:
         auto_exit: bool = False,
         lang: str = "zh",
         on_lang_change: Optional[Callable[[str], None]] = None,
+        ai_director: Any = None,
     ):
         self.live = live
+        self.ai_director = ai_director
         self.open_web_cb = open_web_cb
         self.shutdown_cb = shutdown_cb
         self.collapsed = start_collapsed
@@ -583,6 +585,7 @@ class InGameOverlayHUD:
             ("strategy", self._t("tab_strategy")),
             ("cars", self._t("tab_cars")),
             ("weather", self._t("tab_weather")),
+            ("ai", self._t("tab_ai")),
             ("settings", self._t("tab_settings")),
         ]
         for key, label in tabs_def:
@@ -602,6 +605,7 @@ class InGameOverlayHUD:
         self._build_tab_strategy()
         self._build_tab_cars()
         self._build_tab_weather()
+        self._build_tab_ai()
         self._build_tab_settings()
         self._switch_tab(cur_tab)
 
@@ -943,7 +947,129 @@ class InGameOverlayHUD:
 
         self._btn(c, self._t("btn_w_apply"), self._act_weather_custom, bg=GREEN, fg="#06120d", pady=6).pack(fill="x", pady=(8, 0))
 
-    # ---- TAB 5: OVERLAY SETTINGS & HOTKEYS ----
+    # ---- TAB 5: AUTONOMOUS AI RACE DIRECTOR ----
+    def _build_tab_ai(self) -> None:
+        f = tk.Frame(self.body, bg=BG)
+        self.tab_frames["ai"] = f
+
+        c0 = tk.Frame(f, bg=BG_CARD, padx=8, pady=6, highlightthickness=1, highlightbackground=BORDER)
+        c0.pack(fill="x", pady=(0, 6))
+        hdr = tk.Frame(c0, bg=BG_CARD)
+        hdr.pack(fill="x")
+        tk.Label(hdr, text=self._t("ai_title"), bg=BG_CARD, fg=TEXT, font=("Microsoft YaHei UI", 9, "bold")).pack(side="left")
+        self.lbl_ai_state = tk.Label(hdr, text=self._t("ai_idle"), bg=BG_CARD, fg=MUTED, font=("Microsoft YaHei UI", 8, "bold"))
+        self.lbl_ai_state.pack(side="right")
+
+        tk.Label(c0, text=self._t("ai_guard_note"), bg=BG_CARD, fg="#fde047", font=("Microsoft YaHei UI", 7), anchor="w").pack(fill="x", pady=(3, 1))
+        self.lbl_ai_budget = tk.Label(c0, text="", bg=BG_CARD, fg="#93c5fd", font=("Consolas", 8), anchor="w")
+        self.lbl_ai_budget.pack(fill="x")
+
+        c1 = tk.Frame(f, bg=BG_CARD, padx=8, pady=6, highlightthickness=1, highlightbackground=BORDER)
+        c1.pack(fill="x", pady=(0, 6))
+        tk.Label(c1, text=self._t("ai_dir_lbl"), bg=BG_CARD, fg=MUTED, font=("Microsoft YaHei UI", 8), anchor="w").pack(fill="x", pady=(0, 3))
+        self.txt_ai_dir = tk.Text(
+            c1, height=4, bg=BG_INPUT, fg=TEXT, insertbackground=TEXT, wrap="word",
+            bd=0, font=("Microsoft YaHei UI", 8), highlightthickness=1, highlightbackground=BORDER
+        )
+        self.txt_ai_dir.pack(fill="x", pady=(0, 4))
+        if self.ai_director and getattr(self.ai_director, "directive", ""):
+            self.txt_ai_dir.insert("1.0", self.ai_director.directive)
+
+        ex_row = tk.Frame(c1, bg=BG_CARD)
+        ex_row.pack(fill="x", pady=(0, 5))
+        self._btn(ex_row, self._t("ai_ex1_btn"), lambda: self._fill_ai_directive(self._t("ai_ex1_txt")), bg=BG_HOVER, fg="#93c5fd", font_size=7, pady=2).pack(side="left", fill="x", expand=True, padx=(0, 2))
+        self._btn(ex_row, self._t("ai_ex2_btn"), lambda: self._fill_ai_directive(self._t("ai_ex2_txt")), bg=BG_HOVER, fg="#fde047", font_size=7, pady=2).pack(side="left", fill="x", expand=True, padx=(2, 0))
+
+        b_row1 = tk.Frame(c1, bg=BG_CARD)
+        b_row1.pack(fill="x", pady=(0, 3))
+        self._btn(b_row1, self._t("ai_btn_start"), self._act_ai_start, bg=GREEN, fg="#06120d", font_size=8, pady=4).pack(side="left", fill="x", expand=True, padx=(0, 2))
+        self._btn(b_row1, self._t("ai_btn_stop"), self._act_ai_stop, bg=RED, fg="#fff", font_size=8, pady=4).pack(side="left", fill="x", expand=True, padx=2)
+        self._btn(b_row1, self._t("ai_btn_step"), self._act_ai_step, bg=BLUE, fg="#fff", font_size=8, pady=4).pack(side="left", fill="x", expand=True, padx=(2, 0))
+
+        b_row2 = tk.Frame(c1, bg=BG_CARD)
+        b_row2.pack(fill="x")
+        self._btn(b_row2, self._t("ai_btn_upd"), self._act_ai_update_dir, bg=AMBER, fg="#0b0e14", font_size=8, pady=3).pack(side="left", fill="x", expand=True, padx=(0, 2))
+        self._btn(b_row2, self._t("ai_btn_rel"), self._act_ai_release, bg=BG_HOVER, fg=TEXT, font_size=8, pady=3).pack(side="left", fill="x", expand=True, padx=(2, 0))
+
+        c2 = tk.Frame(f, bg=BG_CARD, padx=8, pady=6, highlightthickness=1, highlightbackground=BORDER)
+        c2.pack(fill="both", expand=True)
+        tk.Label(c2, text=self._t("ai_log_hdr"), bg=BG_CARD, fg=TEXT, font=("Microsoft YaHei UI", 8, "bold"), anchor="w").pack(fill="x", pady=(0, 3))
+        self.lbl_ai_thought = tk.Label(
+            c2, text=self._t("ai_no_thought"), bg=BG_INPUT, fg="#cbd5e1",
+            font=("Microsoft YaHei UI", 8), anchor="nw", justify="left", wraplength=395, padx=6, pady=6
+        )
+        self.lbl_ai_thought.pack(fill="both", expand=True, pady=(0, 5))
+        self._btn(c2, self._t("ai_btn_cfg"), self._open_web, bg=BG_HOVER, fg="#93c5fd", font_size=8, pady=4).pack(fill="x")
+
+    def _fill_ai_directive(self, txt: str) -> None:
+        self.txt_ai_dir.delete("1.0", "end")
+        self.txt_ai_dir.insert("1.0", txt)
+
+    def _act_ai_start(self) -> None:
+        if not self.ai_director:
+            return
+        d = self.txt_ai_dir.get("1.0", "end").strip()
+        self._run_async(lambda: self.ai_director.start(d))
+
+    def _act_ai_stop(self) -> None:
+        if not self.ai_director:
+            return
+        self._run_async(lambda: self.ai_director.stop())
+
+    def _act_ai_step(self) -> None:
+        if not self.ai_director:
+            return
+        d = self.txt_ai_dir.get("1.0", "end").strip()
+        if d:
+            self.ai_director.directive = d
+        self._toast(self._t("ai_busy"), "#93c5fd")
+        self._run_async(lambda: self.ai_director.step_once())
+
+    def _act_ai_update_dir(self) -> None:
+        if not self.ai_director:
+            return
+        d = self.txt_ai_dir.get("1.0", "end").strip()
+        self._run_async(lambda: self.ai_director.update_directive(d))
+
+    def _act_ai_release(self) -> None:
+        if not self.ai_director:
+            return
+        self._run_async(lambda: self.ai_director.release_ai_controls(all_controls=False))
+
+    def _refresh_ai_panel(self) -> None:
+        if not self.ai_director or not hasattr(self, "lbl_ai_state"):
+            return
+        try:
+            st = self.ai_director.get_status()
+            if st.get("busy"):
+                self.lbl_ai_state.configure(text=self._t("ai_busy"), fg="#fde047")
+            elif st.get("running"):
+                self.lbl_ai_state.configure(text=self._t("ai_running", n=st.get("step_count", 0)), fg="#34d399")
+            else:
+                self.lbl_ai_state.configure(text=self._t("ai_idle"), fg=MUTED)
+            b = st.get("budget") or {}
+            self.lbl_ai_budget.configure(
+                text=self._t(
+                    "ai_budget_fmt",
+                    mj=b.get("major_used", 0), mj_max=b.get("major_max", 3), mj_cd=int(b.get("major_cooldown_rem", 0)),
+                    mn=b.get("minor_used", 0), mn_max=b.get("minor_max", 6), mn_cd=int(b.get("minor_cooldown_rem", 0)),
+                )
+            )
+            lines = []
+            if st.get("phase"):
+                lines.append(f"[{st['phase']}]")
+            if st.get("last_thought"):
+                lines.append(st["last_thought"])
+            logs = st.get("logs") or []
+            if logs and logs[0].get("executed"):
+                lines.append("→ " + " | ".join(logs[0]["executed"][:4]))
+            if st.get("last_error"):
+                lines.append(f"⚠️ {st['last_error']}")
+            self.lbl_ai_thought.configure(text="\n".join(lines) if lines else self._t("ai_no_thought"))
+        except Exception:
+            pass
+
+    # ---- TAB 6: OVERLAY SETTINGS & HOTKEYS ----
     def _build_tab_settings(self) -> None:
         f = tk.Frame(self.body, bg=BG)
         self.tab_frames["settings"] = f
@@ -1223,6 +1349,7 @@ class InGameOverlayHUD:
         if not data or self._closing:
             return
         self.last_live_data = data
+        self._refresh_ai_panel()
         st = data.get("status") or {}
         sess = data.get("session")
 

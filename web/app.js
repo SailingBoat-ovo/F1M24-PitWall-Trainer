@@ -95,11 +95,16 @@ function wearColor(pct) {
 }
 
 // ---------------- Navigation & Init ----------------
+function isLiveModeTab(tab) {
+  return tab === "live-memory" || tab === "ai-director";
+}
+
 function syncSaveBarVisibility() {
   const grp = document.getElementById("saveBarGroup");
   if (grp) {
-    grp.classList.toggle("hidden", state.activeTab === "live-memory");
-    grp.style.display = state.activeTab === "live-memory" ? "none" : "inline-flex";
+    const hide = isLiveModeTab(state.activeTab);
+    grp.classList.toggle("hidden", hide);
+    grp.style.display = hide ? "none" : "inline-flex";
   }
   updateHeaderAndSidebar();
 }
@@ -114,7 +119,7 @@ function updateHeaderAndSidebar() {
   const lbl3 = document.getElementById("sbLbl3");
   const lbl4 = document.getElementById("sbLbl4");
 
-  if (state.activeTab === "live-memory") {
+  if (isLiveModeTab(state.activeTab)) {
     if (titleEl) titleEl.textContent = T("sb_live_title");
     if (lbl1) lbl1.textContent = T("sb_live_l1");
     if (lbl2) lbl2.textContent = T("sb_live_l2");
@@ -201,6 +206,11 @@ async function refreshTab(tab) {
     await pollLiveState(true);
     return;
   }
+  if (tab === "ai-director") {
+    await pollLiveState(true);
+    await loadAiStatus(true);
+    return;
+  }
   if (!state.overview) return;
   try {
     if (tab === "race-control" || tab === "cars-telemetry") {
@@ -224,7 +234,8 @@ async function refreshAll() {
   await loadSavesList().catch(() => {});
   await loadStatus().catch(() => {});
   await pollLiveState(true);
-  if (state.overview && state.activeTab !== "live-memory") {
+  await loadAiStatus(true).catch(() => {});
+  if (state.overview && !isLiveModeTab(state.activeTab)) {
     await refreshTab(state.activeTab);
   }
 }
@@ -1087,17 +1098,8 @@ async function loadCareer() {
     pb.appendChild(tr);
   }
 
-  // Driver Stats Selector
-  const ds = document.getElementById("statDriverSelect");
-  const prevDrv = ds.value;
-  ds.innerHTML = "";
-  for (const drv of d.drivers) {
-    const o = document.createElement("option");
-    o.value = drv.staff_id;
-    o.textContent = `${drv.name} (${drv.code}) · 综评 ${drv.overall}${drv.is_player ? " ⭐" : ""}`;
-    ds.appendChild(o);
-  }
-  if (prevDrv && [...ds.options].some((o) => o.value === prevDrv)) ds.value = prevDrv;
+  // All Drivers Selector (F1 + F1 Affiliates + F2 + F3 + Free Agents, e.g. Kimi Antonelli!)
+  populateDriverSelectors(true);
   renderSelectedDriverStats();
 
   // Calendar weather & SC chance
@@ -1121,9 +1123,86 @@ async function loadCareer() {
   }
 }
 
+function getCareerDriverPool() {
+  return state.career?.all_drivers || state.career?.drivers || [];
+}
+
+function driverOptionLabel(drv) {
+  const en = isEn();
+  const team = (en ? drv.team_name_en : drv.team_name) || drv.team_name || "";
+  const ser = drv.series ? `[${drv.series}] ` : "";
+  return `${ser}${drv.name} (${drv.code}) · ${team} · ${T("drv_ovr_fmt", { ovr: drv.overall })}${drv.is_player ? " ⭐" : ""}`;
+}
+
+function matchesDriverQuery(drv, query, seriesFilter = "ALL") {
+  if (seriesFilter && seriesFilter !== "ALL" && drv.series !== seriesFilter) return false;
+  if (!query) return true;
+  const q = query.toLowerCase();
+  const hay = `${drv.name} ${drv.code} ${drv.team_name || ""} ${drv.team_name_en || ""} ${drv.series || ""}`.toLowerCase();
+  return hay.includes(q);
+}
+
+function populateDriverSelectors(preserveSelected = true) {
+  const pool = getCareerDriverPool();
+  // 1. Target driver selector
+  const ds = document.getElementById("statDriverSelect");
+  const prevTgt = preserveSelected ? ds.value : "";
+  const qTgt = (document.getElementById("statDriverSearch")?.value || "").trim();
+  const serTgt = document.getElementById("statDriverSeries")?.value || "ALL";
+  const tgtList = pool.filter((drv) => matchesDriverQuery(drv, qTgt, serTgt));
+  ds.innerHTML = "";
+  if (!tgtList.length) {
+    ds.innerHTML = `<option value="">${esc(T("drv_no_match"))}</option>`;
+  } else {
+    for (const drv of tgtList) {
+      const o = document.createElement("option");
+      o.value = drv.staff_id;
+      o.textContent = driverOptionLabel(drv);
+      ds.appendChild(o);
+    }
+    if (prevTgt && [...ds.options].some((o) => o.value === prevTgt)) {
+      ds.value = prevTgt;
+    }
+  }
+
+  // 2. Source driver selector (for Copy From Another Driver)
+  const srcSel = document.getElementById("copySrcSelect");
+  if (srcSel) {
+    const prevSrc = preserveSelected ? srcSel.value : "";
+    const qSrc = (document.getElementById("copySrcSearch")?.value || "").trim();
+    const srcList = pool.filter((drv) => matchesDriverQuery(drv, qSrc, "ALL"));
+    srcSel.innerHTML = "";
+    if (!srcList.length) {
+      srcSel.innerHTML = `<option value="">${esc(T("drv_no_match"))}</option>`;
+    } else {
+      for (const drv of srcList) {
+        const o = document.createElement("option");
+        o.value = drv.staff_id;
+        o.textContent = driverOptionLabel(drv);
+        srcSel.appendChild(o);
+      }
+      if (prevSrc && [...srcSel.options].some((o) => o.value === prevSrc)) {
+        srcSel.value = prevSrc;
+      } else if (!qSrc) {
+        // Default source to Max Verstappen (or highest OVR driver) for quick cloning
+        const maxV = srcList.find((x) => x.name.toLowerCase().includes("verstappen"));
+        if (maxV) srcSel.value = String(maxV.staff_id);
+      }
+    }
+  }
+}
+
+function updateLiveDriverOvrBadge() {
+  const ranges = [...document.querySelectorAll(".stat-range")];
+  if (!ranges.length) return;
+  const avg = ranges.reduce((acc, el) => acc + Number(el.value || 0), 0) / ranges.length;
+  const b = document.getElementById("drvLiveOvr");
+  if (b) b.textContent = `OVR ${avg.toFixed(1)}`;
+}
+
 function renderSelectedDriverStats() {
   const sid = Number(document.getElementById("statDriverSelect").value);
-  const drv = state.career?.drivers.find((x) => x.staff_id === sid);
+  const drv = getCareerDriverPool().find((x) => x.staff_id === sid);
   if (!drv) return;
   const grid = document.getElementById("driverStatsGrid");
   grid.innerHTML = state.career.driver_stat_defs
@@ -1136,27 +1215,49 @@ function renderSelectedDriverStats() {
             <strong id="sv_${def.id}">${v}</strong>
           </div>
           <input type="range" min="1" max="100" value="${v}" class="stat-range" data-stat-id="${def.id}"
-                 oninput="document.getElementById('sv_${def.id}').textContent=this.value" />
+                 oninput="document.getElementById('sv_${def.id}').textContent=this.value; updateLiveDriverOvrBadge();" />
         </div>
       `;
     })
     .join("");
-  document.getElementById("drvUnspentXp").value = drv.unspent_xp;
-  document.getElementById("drvMentality").value = String(drv.mentality);
+  document.getElementById("drvImprovability").value = drv.improvability ?? 50;
+  document.getElementById("drvAggression").value = drv.aggression ?? 50;
+  document.getElementById("drvMarketability").value = drv.marketability ?? 50;
+  document.getElementById("drvUnspentXp").value = drv.unspent_xp ?? 0;
+  document.getElementById("drvMentality").value = String(drv.mentality_opinion ?? 2);
+  document.getElementById("drvSuperLicense").checked = !!drv.has_super_license;
+  updateLiveDriverOvrBadge();
 }
+window.updateLiveDriverOvrBadge = updateLiveDriverOvrBadge;
 
 document.getElementById("statDriverSelect").addEventListener("change", renderSelectedDriverStats);
+document.getElementById("statDriverSearch")?.addEventListener("input", () => {
+  populateDriverSelectors(true);
+  renderSelectedDriverStats();
+});
+document.getElementById("statDriverSeries")?.addEventListener("change", () => {
+  populateDriverSelectors(true);
+  renderSelectedDriverStats();
+});
+document.getElementById("copySrcSearch")?.addEventListener("input", () => {
+  populateDriverSelectors(true);
+});
 
 document.getElementById("btnMaxDriverStats").addEventListener("click", () => {
   document.querySelectorAll(".stat-range").forEach((inp) => {
     inp.value = "99";
     document.getElementById(`sv_${inp.dataset.statId}`).textContent = "99";
   });
+  document.getElementById("drvImprovability").value = "100";
+  document.getElementById("drvMarketability").value = "99";
   document.getElementById("drvMentality").value = "0";
+  document.getElementById("drvSuperLicense").checked = true;
+  updateLiveDriverOvrBadge();
 });
 
 document.getElementById("btnSaveDriverStats").addEventListener("click", async () => {
   const sid = Number(document.getElementById("statDriverSelect").value);
+  if (!sid) return;
   const stats = {};
   document.querySelectorAll(".stat-range").forEach((inp) => {
     stats[inp.dataset.statId] = Number(inp.value);
@@ -1165,8 +1266,12 @@ document.getElementById("btnSaveDriverStats").addEventListener("click", async ()
     const res = await apiPost("/api/career/driver_stats", {
       staff_id: sid,
       stats,
+      improvability: Number(document.getElementById("drvImprovability").value || 50),
+      aggression: Number(document.getElementById("drvAggression").value || 50),
+      marketability: Number(document.getElementById("drvMarketability").value || 50),
+      has_super_license: !!document.getElementById("drvSuperLicense").checked,
       unspent_xp: Number(document.getElementById("drvUnspentXp").value || 0),
-      mentality: Number(document.getElementById("drvMentality").value || 0),
+      mentality_opinion: Number(document.getElementById("drvMentality").value || 2),
     });
     toast(res.message);
     await loadStatus();
@@ -1175,6 +1280,44 @@ document.getElementById("btnSaveDriverStats").addEventListener("click", async ()
     toast(e.message, "err");
   }
 });
+
+document.getElementById("btnCopyDriver")?.addEventListener("click", async () => {
+  const srcId = Number(document.getElementById("copySrcSelect").value);
+  const tgtId = Number(document.getElementById("statDriverSelect").value);
+  if (!srcId || !tgtId) return;
+  if (srcId === tgtId) {
+    toast(T("drv_copy_same"), "warn");
+    return;
+  }
+  try {
+    const res = await apiPost("/api/career/driver_copy", {
+      source_staff_id: srcId,
+      target_staff_id: tgtId,
+      copy_stats: !!document.getElementById("copyStatsChk").checked,
+      copy_growth: !!document.getElementById("copyGrowthChk").checked,
+      copy_mentality: !!document.getElementById("copyMentChk").checked,
+      delta: Number(document.getElementById("copyDelta").value || 0),
+    });
+    toast(res.message);
+    await loadStatus();
+    await loadCareer();
+  } catch (e) {
+    toast(e.message, "err");
+  }
+});
+
+window.applyDriverPreset = async function (preset) {
+  const tgtId = Number(document.getElementById("statDriverSelect").value);
+  if (!tgtId) return;
+  try {
+    const res = await apiPost("/api/career/driver_preset", { staff_id: tgtId, preset });
+    toast(res.message);
+    await loadStatus();
+    await loadCareer();
+  } catch (e) {
+    toast(e.message, "err");
+  }
+};
 
 window.saveBalance = async function (tid) {
   const bal = Number(document.getElementById(`bal_${tid}`).value);
@@ -2010,6 +2153,9 @@ setInterval(() => {
   if (!autoBox || !autoBox.checked) return;
   if (state.activeTab === "live-memory") {
     pollLiveState(true);
+  } else if (state.activeTab === "ai-director") {
+    pollLiveState(true);
+    loadAiStatus(false).catch(() => {});
   } else {
     // Lightweight top-pill status check even when viewing Save tabs
     apiGet("/api/live/status")
@@ -2017,3 +2163,265 @@ setInterval(() => {
       .catch(() => {});
   }
 }, 1000);
+
+// =========================================================================
+// TAB AI: AUTONOMOUS LLM AI RACE DIRECTOR CONTROLLER
+// =========================================================================
+let aiPresetsCache = null;
+let aiCfgLoadedOnce = false;
+
+function collectAiConfigFromForm() {
+  return {
+    provider: document.getElementById("aiProvider").value,
+    api_type: document.getElementById("aiApiType").value,
+    base_url: document.getElementById("aiBaseUrl").value.trim(),
+    model: document.getElementById("aiModel").value.trim(),
+    api_key: document.getElementById("aiApiKey").value.trim(),
+    interval_sec: Number(document.getElementById("aiInterval").value || 15),
+    major_cooldown_sim: Number(document.getElementById("aiMajorCd").value || 200),
+    max_major_incidents: Number(document.getElementById("aiMaxMajor").value || 3),
+    minor_cooldown_sim: Number(document.getElementById("aiMinorCd").value || 90),
+    max_minor_incidents: Number(document.getElementById("aiMaxMinor").value || 6),
+    temperature: Number(document.getElementById("aiTemp").value || 0.35),
+    allow_incidents: !!document.getElementById("aiAllowInc").checked,
+    auto_release_on_stop: !!document.getElementById("aiAutoRel").checked,
+  };
+}
+
+function populateAiConfigForm(cfg) {
+  if (!cfg) return;
+  setInputIfNotFocused("aiProvider", cfg.provider || "gemini");
+  setInputIfNotFocused("aiApiType", cfg.api_type || "gemini_native");
+  setInputIfNotFocused("aiBaseUrl", cfg.base_url || "");
+  setInputIfNotFocused("aiModel", cfg.model || "");
+  setInputIfNotFocused("aiApiKey", cfg.api_key || "");
+  setInputIfNotFocused("aiInterval", cfg.interval_sec ?? 15);
+  setInputIfNotFocused("aiMajorCd", cfg.major_cooldown_sim ?? 200);
+  setInputIfNotFocused("aiMaxMajor", cfg.max_major_incidents ?? 3);
+  setInputIfNotFocused("aiMinorCd", cfg.minor_cooldown_sim ?? 90);
+  setInputIfNotFocused("aiMaxMinor", cfg.max_minor_incidents ?? 6);
+  setInputIfNotFocused("aiTemp", cfg.temperature ?? 0.35);
+  const aiInc = document.getElementById("aiAllowInc");
+  if (aiInc && document.activeElement !== aiInc) aiInc.checked = cfg.allow_incidents !== false;
+  const aiRel = document.getElementById("aiAutoRel");
+  if (aiRel && document.activeElement !== aiRel) aiRel.checked = cfg.auto_release_on_stop !== false;
+}
+
+function renderAiStatus(st) {
+  if (!st) return;
+  if (st.presets) aiPresetsCache = st.presets;
+  if (!aiCfgLoadedOnce) {
+    populateAiConfigForm(st.config);
+    if (st.directive && !document.getElementById("aiDirectiveInput").value) {
+      document.getElementById("aiDirectiveInput").value = st.directive;
+    }
+    aiCfgLoadedOnce = true;
+  }
+
+  const navTag = document.getElementById("navAiTag");
+  if (navTag) {
+    navTag.textContent = st.running ? "RUN" : "IDLE";
+    navTag.classList.toggle("running", !!st.running);
+  }
+
+  const runEl = document.getElementById("aiRunState");
+  if (runEl) {
+    if (st.busy) runEl.textContent = T("ai_busy");
+    else if (st.running) runEl.textContent = T("ai_running", { n: st.step_count || 0 });
+    else runEl.textContent = T("ai_idle");
+  }
+
+  const goalBadge = document.getElementById("aiGoalBadge");
+  if (goalBadge) {
+    if (st.goal_achieved) {
+      goalBadge.textContent = T("ai_goal_done");
+      goalBadge.className = "badge badge-amber";
+    } else if (st.running) {
+      goalBadge.textContent = T("ai_goal_active");
+      goalBadge.className = "badge badge-green";
+    } else {
+      goalBadge.textContent = T("ai_goal_idle");
+      goalBadge.className = "badge badge-blue";
+    }
+  }
+
+  const phaseEl = document.getElementById("aiPhaseVal");
+  if (phaseEl) phaseEl.textContent = st.phase || "--";
+
+  const b = st.budget || {};
+  const majEl = document.getElementById("aiMajorBudget");
+  const minEl = document.getElementById("aiMinorBudget");
+  if (majEl) {
+    const stTxt = !b.allow_incidents ? T("ai_disabled") : (b.major_ready ? T("ai_ready") : T("ai_cd_fmt", { s: Math.ceil(b.major_cooldown_rem || 0) }));
+    majEl.textContent = `${b.major_used ?? 0} / ${b.major_max ?? 3} · ${stTxt}`;
+  }
+  if (minEl) {
+    const stTxt = !b.allow_incidents ? T("ai_disabled") : (b.minor_ready ? T("ai_ready") : T("ai_cd_fmt", { s: Math.ceil(b.minor_cooldown_rem || 0) }));
+    minEl.textContent = `${b.minor_used ?? 0} / ${b.minor_max ?? 6} · ${stTxt}`;
+  }
+
+  const feed = document.getElementById("aiLogFeed");
+  if (feed) {
+    const logs = st.logs || [];
+    if (!logs.length) {
+      feed.innerHTML = `<div class="empty-box">${esc(T("ai_log_empty"))}</div>`;
+    } else {
+      feed.innerHTML = logs.map((e) => {
+        const cls = e.kind === "error" ? "err" : (e.kind === "system" || e.kind === "user" ? "sys" : "");
+        const meta = e.kind === "step" ? `L${e.lap} · ${e.sim_time}s` : e.kind.toUpperCase();
+        const phaseB = e.phase ? `<span class="badge badge-blue">${esc(e.phase)}</span>` : "";
+        const thHtml = e.thought ? `<div class="ai-log-thought">${esc(e.thought)}</div>` : `<div class="ai-log-thought">${esc(e.summary)}</div>`;
+        const chips = [
+          ...(e.executed || []).map((x) => `<span class="badge badge-green">${esc(x)}</span>`),
+          ...(e.blocked || []).map((x) => `<span class="badge badge-amber">${esc(x)}</span>`),
+        ].join("");
+        return `
+          <div class="ai-log-entry ${cls}">
+            <div class="ai-log-head">
+              <span>${esc(e.ts)} · ${esc(meta)}</span>
+              ${phaseB}
+            </div>
+            ${thHtml}
+            ${chips ? `<div class="ai-log-chips">${chips}</div>` : ""}
+          </div>
+        `;
+      }).join("");
+    }
+  }
+}
+
+async function loadAiStatus(forceForm = false) {
+  const res = await apiGet("/api/ai/status");
+  if (forceForm) aiCfgLoadedOnce = false;
+  renderAiStatus(res.status);
+}
+
+document.getElementById("aiProvider")?.addEventListener("change", (e) => {
+  const p = aiPresetsCache?.[e.target.value];
+  if (!p) return;
+  document.getElementById("aiApiType").value = p.api_type;
+  document.getElementById("aiBaseUrl").value = p.base_url;
+  document.getElementById("aiModel").value = p.model;
+});
+
+document.getElementById("btnAiToggleKey")?.addEventListener("click", () => {
+  const inp = document.getElementById("aiApiKey");
+  const btn = document.getElementById("btnAiToggleKey");
+  if (!inp || !btn) return;
+  const isPw = inp.type === "password";
+  inp.type = isPw ? "text" : "password";
+  btn.textContent = isPw ? T("ai_key_hide") : T("ai_key_show");
+});
+
+window.aiFillExample = function (key) {
+  const map = {
+    russell: T("ai_ex_russell"),
+    hulkenberg: T("ai_ex_hulk"),
+    tight_battle: T("ai_ex_tight"),
+  };
+  const inp = document.getElementById("aiDirectiveInput");
+  if (inp && map[key]) inp.value = map[key];
+};
+
+document.getElementById("btnAiSaveCfg")?.addEventListener("click", async () => {
+  try {
+    const res = await apiPost("/api/ai/config", collectAiConfigFromForm());
+    toast(res.message);
+  } catch (e) {
+    toast(e.message, "err");
+  }
+});
+
+document.getElementById("btnAiTest")?.addEventListener("click", async () => {
+  toast(T("ai_testing"), "ok");
+  try {
+    const res = await apiPost("/api/ai/test", collectAiConfigFromForm());
+    toast(res.message, "ok");
+  } catch (e) {
+    toast(e.message, "err");
+  }
+});
+
+document.getElementById("btnAiStart")?.addEventListener("click", async () => {
+  try {
+    const res = await apiPost("/api/ai/start", {
+      directive: document.getElementById("aiDirectiveInput").value,
+      config: collectAiConfigFromForm(),
+    });
+    toast(res.message);
+    renderAiStatus(res.status);
+  } catch (e) {
+    toast(e.message, "err");
+  }
+});
+
+document.getElementById("btnAiStop")?.addEventListener("click", async () => {
+  try {
+    const res = await apiPost("/api/ai/stop", {
+      release_overrides: !!document.getElementById("aiAutoRel").checked,
+    });
+    toast(res.message);
+    renderAiStatus(res.status);
+  } catch (e) {
+    toast(e.message, "err");
+  }
+});
+
+document.getElementById("btnAiStep")?.addEventListener("click", async () => {
+  toast(T("ai_stepping"), "ok");
+  try {
+    const res = await apiPost("/api/ai/step", {
+      directive: document.getElementById("aiDirectiveInput").value,
+      config: collectAiConfigFromForm(),
+    });
+    toast(res.message);
+    renderAiStatus(res.status);
+    await pollLiveState(false);
+  } catch (e) {
+    toast(e.message, "err");
+    await loadAiStatus(false).catch(() => {});
+  }
+});
+
+document.getElementById("btnAiUpdateDir")?.addEventListener("click", async () => {
+  try {
+    const res = await apiPost("/api/ai/directive", {
+      directive: document.getElementById("aiDirectiveInput").value,
+    });
+    toast(res.message);
+    renderAiStatus(res.status);
+  } catch (e) {
+    toast(e.message, "err");
+  }
+});
+
+document.getElementById("btnAiRelease")?.addEventListener("click", async () => {
+  try {
+    const res = await apiPost("/api/ai/release", { all: false });
+    toast(res.message);
+    await loadAiStatus(false);
+    await pollLiveState(false);
+  } catch (e) {
+    toast(e.message, "err");
+  }
+});
+
+document.getElementById("btnAiRefresh")?.addEventListener("click", () => loadAiStatus(false).catch((e) => toast(e.message, "err")));
+document.getElementById("btnAiClearLog")?.addEventListener("click", async () => {
+  try {
+    const res = await apiPost("/api/ai/clear_log", { reset_budget: false });
+    toast(res.message);
+    await loadAiStatus(false);
+  } catch (e) {
+    toast(e.message, "err");
+  }
+});
+document.getElementById("btnAiResetBudget")?.addEventListener("click", async () => {
+  try {
+    const res = await apiPost("/api/ai/clear_log", { reset_budget: true });
+    toast(res.message);
+    await loadAiStatus(false);
+  } catch (e) {
+    toast(e.message, "err");
+  }
+});

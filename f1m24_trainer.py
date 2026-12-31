@@ -28,6 +28,7 @@ WEB_DIR = TRAINER_ROOT / "web"
 if str(TRAINER_ROOT) not in sys.path:
     sys.path.insert(0, str(TRAINER_ROOT))
 
+from core.ai_director import AIDirectorEngine
 from core.db_service import TrainerService
 from core.i18n import LICENSE_NAME, REPO_URL, load_saved_lang, normalize_lang, save_lang
 from core.live_memory import LiveMemoryTrainer
@@ -55,6 +56,7 @@ class AppState:
         # completely independent of any .sav file (works in Moments / Race Replay / zero-save!).
         self.live = LiveMemoryTrainer(roster_provider=None)
         self.live.lang = self.lang
+        self.ai = AIDirectorEngine(self.live, self.trainer_root, lang=self.lang)
         self.overlay: Any = None
 
     def get_cached_roster(self) -> Dict[int, Dict[str, Any]]:
@@ -95,6 +97,7 @@ class AppState:
         return self.service
 
     def close(self) -> None:
+        self.ai.close()
         self.live.close()
         with self.lock:
             if self.session is not None:
@@ -193,6 +196,9 @@ def make_handler(state: AppState, server_ref: Optional[list] = None):
                     auto_att = qs.get("auto", ["1"])[0] != "0"
                     self._send_json({"ok": True, "data": state.live.get_live_state(auto_attach=auto_att)})
                     return
+                if path == "/api/ai/status":
+                    self._send_json({"ok": True, "status": state.ai.get_status()})
+                    return
 
                 with state.lock:
                     if path == "/api/saves":
@@ -247,6 +253,7 @@ def make_handler(state: AppState, server_ref: Optional[list] = None):
                     new_lang = save_lang(state.trainer_root, body.get("lang", "zh"))
                     state.lang = new_lang
                     state.live.lang = new_lang
+                    state.ai.lang = new_lang
                     if state.overlay is not None:
                         try:
                             state.overlay.request_lang(new_lang)
@@ -385,6 +392,53 @@ def make_handler(state: AppState, server_ref: Optional[list] = None):
                         target=body.get("target"),
                         reset_auto=bool(body.get("reset_auto", False)),
                     )
+                    self._send_json(res)
+                    return
+
+                # Autonomous LLM AI Race Director endpoints
+                if path == "/api/ai/config":
+                    cfg = state.ai.save_config(body)
+                    msg = (
+                        "💾 AI Race Director configuration saved!"
+                        if state.lang == "en"
+                        else "💾 AI 操盘导演配置已保存至本地 config.json！"
+                    )
+                    self._send_json({"ok": True, "config": cfg, "message": msg})
+                    return
+                if path == "/api/ai/test":
+                    res = state.ai.test_connection(body if body else None)
+                    self._send_json(res)
+                    return
+                if path == "/api/ai/start":
+                    res = state.ai.start(
+                        directive=str(body.get("directive", "")),
+                        cfg_patch=body.get("config"),
+                    )
+                    self._send_json(res)
+                    return
+                if path == "/api/ai/stop":
+                    rel = body.get("release_overrides")
+                    res = state.ai.stop(release_overrides=bool(rel) if rel is not None else None)
+                    self._send_json(res)
+                    return
+                if path == "/api/ai/directive":
+                    res = state.ai.update_directive(str(body.get("directive", "")))
+                    self._send_json(res)
+                    return
+                if path == "/api/ai/step":
+                    if body.get("directive"):
+                        state.ai.directive = str(body["directive"]).strip()
+                    if isinstance(body.get("config"), dict):
+                        state.ai.save_config(body["config"])
+                    res = state.ai.step_once()
+                    self._send_json(res, status=200 if res.get("ok") else 400)
+                    return
+                if path == "/api/ai/release":
+                    res = state.ai.release_ai_controls(all_controls=bool(body.get("all", False)))
+                    self._send_json(res)
+                    return
+                if path == "/api/ai/clear_log":
+                    res = state.ai.clear_log(reset_budget=bool(body.get("reset_budget", False)))
                     self._send_json(res)
                     return
 
@@ -558,6 +612,31 @@ def make_handler(state: AppState, server_ref: Optional[list] = None):
                             stats=body["stats"],
                             unspent_xp=body.get("unspent_xp"),
                             mentality=body.get("mentality"),
+                            mentality_opinion=body.get("mentality_opinion"),
+                            improvability=body.get("improvability"),
+                            aggression=body.get("aggression"),
+                            marketability=body.get("marketability"),
+                            has_super_license=body.get("has_super_license"),
+                        )
+                        self._send_json(res)
+
+                    elif path == "/api/career/driver_copy":
+                        svc = state.require_service()
+                        res = svc.copy_driver_abilities(
+                            source_staff_id=int(body["source_staff_id"]),
+                            target_staff_id=int(body["target_staff_id"]),
+                            copy_stats=bool(body.get("copy_stats", True)),
+                            copy_growth=bool(body.get("copy_growth", True)),
+                            copy_mentality=bool(body.get("copy_mentality", False)),
+                            delta=int(body.get("delta", 0)),
+                        )
+                        self._send_json(res)
+
+                    elif path == "/api/career/driver_preset":
+                        svc = state.require_service()
+                        res = svc.apply_driver_preset(
+                            staff_id=int(body["staff_id"]),
+                            preset=str(body["preset"]),
                         )
                         self._send_json(res)
 
@@ -762,6 +841,7 @@ def main() -> None:
         def _on_lang_change(new_l: str):
             state.lang = save_lang(TRAINER_ROOT, new_l)
             state.live.lang = state.lang
+            state.ai.lang = state.lang
 
         hud = InGameOverlayHUD(
             live=state.live,
@@ -771,6 +851,7 @@ def main() -> None:
             auto_exit=args.auto_exit,
             lang=state.lang,
             on_lang_change=_on_lang_change,
+            ai_director=state.ai,
         )
         state.overlay = hud
         try:

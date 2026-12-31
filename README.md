@@ -32,8 +32,20 @@ A **100% offline, zero-dependency (Python stdlib only), zero-DLL-injection, bili
 - **指挥全部 20/22 辆赛车进站换胎**：通过游戏官方指令队列 (`ARaceSimManager + 0x770`) 指挥本队或任意对手车手（或一键全部对手）**本圈进站** 换上指定配方（硬胎 H / 中性胎 M / 软胎 S / 半雨胎 I / 全雨胎 W）并可选顺便更换前翼；赛车驶入维修区后自动交还游戏 AI。
 - **单车 / 批量策略接管**：随时接管或恢复任意车手的 **轮胎推进 (Attack..Conserve)**、**燃油模式 (Push/Balanced/Conserve)**、**ERS 策略 (Deploy/Neutral/Harvest/TopUp)**、**DRS 尾翼控制（原版自动 / 强制常开 / 强制禁用）**、**ERS 攻防辅助**、**超车/防守/脏空气/避路肩/让队友**，一键恢复单车或全场游戏 AI 自动。
 
-### 🪟 3. 游戏内半透明悬浮窗 + 网页完整版 + 离线 `.sav` 存档编辑器
-### 🪟 3. In-Game Overlay HUD + Web Pit-Wall Full Edition + Offline `.sav` Editor
+### 🤖 3. AI 赛场操盘导演（支持接入 LLM API）
+### 🤖 3. Autonomous AI Race Director (LLM Puppetmaster Mode)
+- **支持接入任意主流大模型 API**：原生支持 **Google Gemini**、**OpenAI**、**DeepSeek**、**OpenRouter**、**SiliconFlow**、**Ollama 本地免费模型** 与自定义 OpenAI 兼容接口（100% Python 标准库，零依赖；密钥仅保存在本地被 `.gitignore` 忽略的 `config.json`）。
+- **自然语言剧情操盘**：只需直接描述你想要的比赛走势（例如「让 10 名外发车的拉塞尔先靠锁胎/ERS/轻油追到前排，到达前排后立刻松手与我车队公平比拼轮对轮」或「让 19 名发车的惠肯伯格逆袭夺冠」），AI 会按周期读取实时遥测并三阶渐进操盘（优先速度/策略/进站，必要时再低频制造失误）。
+- **程序级硬护栏 (Hard Guardrails)**：系统提示词与底层执行器双重锁定——**绝不修改天气**、**绝不直接触发安全车 / VSC / 红旗 / 黄旗**、单轮最多 1 次事故、大/小事故独立 SimTime 冷却与全场次数上限，确保比赛真实自然。
+- 支持在 **网页完整版** 与 **游戏内悬浮窗 (`🤖AI` 分页)** 双端实时启停、修改指令与查看 AI 推理日志。
+
+### 🌟 4. 全车手能力修改 & 跨车手能力复制（支持 F1 / F2 / F3 / 青训 / 自由车手）
+### 🌟 4. All-Drivers Ability Editor & Cross-Driver Cloning (F1 / F2 / F3 / Free Agents)
+- **覆盖存档内全部 173+ 名车手**（支持实时搜索如 `Antonelli / Kimi / Verstappen`，按赛事筛选 F1 / F1青训 / F2 / F3 / 自由车手）。
+- **一键复制其他车手能力**：可将任意源车手（如 Max Verstappen）的 9 项核心能力、成长潜力、激进度、商业价值与超级驾照一键复制给目标车手（如 2024 赛季的 Kimi Antonelli），并支持 `±` 整体微调偏移与「2026 主力新星 (~86)」「2026 争冠顶级 (~91)」等一键模板。
+
+### 🪟 5. 游戏内半透明悬浮窗 + 网页完整版 + 离线 `.sav` 存档编辑器
+### 🪟 5. In-Game Overlay HUD + Web Pit-Wall Full Edition + Offline `.sav` Editor
 - **In-Game Overlay HUD (`core/overlay_hud.py`)**：无边框半透明置顶浮窗，按 **`F9`** 或 **`Insert`** 在游戏内随时展开/收起为迷你药丸，支持一键切游戏为无边框全屏、随游戏自动启动/退出（`core/auto_watch.py`）。
 - **Web Pit-Wall Full Edition (`web/`)**：完整浏览器大屏面板，除全部实时功能外，还支持 **离线 `.sav` 存档编辑**（排位成绩/杆位/发车罚退、车队资金、9 项车手能力值、部件耐久修复、赛历天气与安全车概率、自动备份与还原、317 张表 SQLite 终端）。
 - **中英双语即时切换 (Bilingual ZH / EN)**：TUI 启动器、游戏内悬浮窗、网页完整版与后端提示均支持 **简体中文 / English** 一键切换。
@@ -79,7 +91,8 @@ F1M24_OfflineTrainer/
 ├── f1m24_trainer.py        # 本地离线 HTTP API 服务 + Overlay/Web 入口
 ├── core/
 │   ├── live_memory.py      # Win32 实时内存引擎 (零 DLL 注入 · 零存档 RAM 名单 · 进站/策略/天气/事故)
-│   ├── overlay_hud.py      # Tkinter + Win32 半透明置顶游戏内悬浮修改器 (ZH/EN)
+│   ├── ai_director.py      # LLM AI 赛场操盘导演引擎 (OpenAI/Gemini API · 禁改天气/赛会与低频事故硬护栏)
+│   ├── overlay_hud.py      # Tkinter + Win32 半透明置顶游戏内悬浮修改器 (ZH/EN · 含 AI 控制分页)
 │   ├── auto_watch.py       # 轻量随游戏自动启动守护进程
 │   ├── i18n.py             # 中英双语字典与配置持久化
 │   ├── enums.py            # 游戏枚举、赛道与车队元数据 (ZH/EN)
