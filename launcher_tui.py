@@ -496,11 +496,13 @@ TUI_TEXT: Dict[str, Dict[str, object]] = {
         "opt_4": "[4] ⚡ 随游戏自动启动开关  [当前状态: {status}]",
         "opt_4_sub": "       开启后每次直接点 Steam 开游戏即自动弹出右上角浮窗，关游戏自动退出",
         "opt_5": "[5] 🌍 切换界面语言 (当前: 简体中文 -> English)",
+        "opt_6": "[6] 🛑 彻底关闭所有后台修改器进程 (一键清理残留进程)",
         "opt_0": "[0] 🚪 退出启动器",
         "auto_on": "已开启 ON",
         "auto_off": "未开启 OFF",
-        "menu_prompt": "请输入选项编号 [1/2/3/4/5/0] (默认 1): ",
-        "invalid_choice": "  [!] 无效选项，请输入 1、2、3、4、5 或 0。",
+        "menu_prompt": "请输入选项编号 [1/2/3/4/5/6/0] (默认 1): ",
+        "invalid_choice": "  [!] 无效选项，请输入 1、2、3、4、5、6 或 0。",
+        "stopped_all": "✅ 已彻底关闭所有后台修改器与自启监听进程！",
         "launching_hud": "🚀 正在启动【游戏内悬浮修改器 (Overlay HUD)】... 按 F9 / Insert 展开收起，窗口将自动关闭。",
         "launching_web": "🌐 正在启动【网页完整版 (Web Pit-Wall Edition)】... 浏览器即将自动打开！",
         "launching_both": "🚀 正在同时启动【游戏内悬浮修改器 + 网页完整版】...",
@@ -547,11 +549,13 @@ TUI_TEXT: Dict[str, Dict[str, object]] = {
         "opt_4": "[4] ⚡ Toggle Auto-Start With Game  [Status: {status}]",
         "opt_4_sub": "       Automatically launches HUD whenever F1 Manager 2024 starts and exits when game closes",
         "opt_5": "[5] 🌍 Switch Language (Current: English -> 简体中文)",
+        "opt_6": "[6] 🛑 Force Stop All Background Trainer Processes",
         "opt_0": "[0] 🚪 Exit Launcher",
         "auto_on": "ENABLED",
         "auto_off": "DISABLED",
-        "menu_prompt": "Choose an option [1/2/3/4/5/0] (default 1): ",
-        "invalid_choice": "  [!] Invalid option. Please enter 1, 2, 3, 4, 5, or 0.",
+        "menu_prompt": "Choose an option [1/2/3/4/5/6/0] (default 1): ",
+        "invalid_choice": "  [!] Invalid option. Please enter 1, 2, 3, 4, 5, 6, or 0.",
+        "stopped_all": "✅ Stopped all background trainer & watcher processes cleanly!",
         "launching_hud": "🚀 Launching In-Game Overlay HUD... Press F9 / Insert anytime. This console will close shortly.",
         "launching_web": "🌐 Launching Web Pit-Wall Full Edition... Opening in your browser!",
         "launching_both": "🚀 Launching both In-Game Overlay HUD + Web Full Edition...",
@@ -652,7 +656,10 @@ def launch_trainer(mode: str, lang: str, dry_run: bool = False) -> int:
     if mode == "web":
         cmd.append("--web-only")
     elif mode == "both":
-        cmd.append("--with-web")
+        cmd.extend(["--with-web", "--auto-exit"])
+    else:
+        # Auto-exit 4s after F1Manager24.exe closes so pythonw.exe NEVER stays resident on desktop!
+        cmd.append("--auto-exit")
 
     t = TUI_TEXT[lang]
     if mode == "hud":
@@ -700,6 +707,7 @@ def run_launch_menu(lang: str, dry_run: bool = False) -> int:
         print(f"  {st_col}{BOLD}{str(t['opt_4']).format(status=status_str)}{RST}")
         print(f"  {fg(148, 163, 184)}{t['opt_4_sub']}{RST}\n")
         print(f"  {fg(192, 132, 252)}{t['opt_5']}{RST}")
+        print(f"  {fg(248, 113, 113)}{t['opt_6']}{RST}")
         print(f"  {fg(148, 163, 184)}{t['opt_0']}{RST}\n")
 
         try:
@@ -726,6 +734,13 @@ def run_launch_menu(lang: str, dry_run: bool = False) -> int:
             continue
         if choice == "5":
             lang = save_lang(TRAINER_ROOT, "en" if lang == "zh" else "zh")
+            continue
+        if choice == "6":
+            from f1m24_trainer import shutdown_existing_instance
+            from core.auto_watch import stop_running_watcher
+            shutdown_existing_instance(18024, TRAINER_ROOT)
+            stop_running_watcher()
+            print(f"\n  {fg(52, 211, 153)}{BOLD}{t['stopped_all']}{RST}")
             continue
         if choice in ("0", "q", "exit"):
             print(f"\n  {fg(148, 163, 184)}{t['bye']}{RST}\n")

@@ -274,19 +274,20 @@ async function loadStatus() {
   updateHeaderAndSidebar();
 }
 
-// Auto-poll external file changes every 2.5 seconds so mid-session saves pop up immediately
+// Auto-poll external file changes gently (paused when browser tab is hidden or on live tabs)
 setInterval(async () => {
+  if (document.hidden || isLiveModeTab(state.activeTab)) return;
   try {
     const res = await apiGet("/api/status");
     if (res.loaded && res.overview) {
       document.getElementById("externalBanner").classList.toggle(
         "hidden",
-        !res.overview.external_update || state.activeTab === "live-memory"
+        !res.overview.external_update || isLiveModeTab(state.activeTab)
       );
       document.getElementById("dirtyDot").classList.toggle("show", !!res.overview.dirty);
     }
   } catch (_) {}
-}, 2500);
+}, 5000);
 
 document.getElementById("saveSelect").addEventListener("change", async (e) => {
   if (!e.target.value) return;
@@ -2147,8 +2148,19 @@ window.lvStratReset = async function (resetAll) {
   }
 };
 
-// Live 1-second real-time auto-polling loop
+// Gentle 1.5s real-time auto-polling loop (sleeps when browser tab is hidden in background!)
+let _hiddenHeartbeatTick = 0;
 setInterval(() => {
+  if (document.hidden) {
+    // Minimal 15s keepalive so --web-only server knows browser tab is still open (0% DOM/memory work)
+    _hiddenHeartbeatTick++;
+    if (_hiddenHeartbeatTick >= 10) {
+      _hiddenHeartbeatTick = 0;
+      fetch("/api/lang", { cache: "no-store" }).catch(() => {});
+    }
+    return;
+  }
+  _hiddenHeartbeatTick = 0;
   const autoBox = document.getElementById("liveAutoRefresh");
   if (!autoBox || !autoBox.checked) return;
   if (state.activeTab === "live-memory") {
@@ -2162,7 +2174,7 @@ setInterval(() => {
       .then((res) => updateLiveTopPill(res.status))
       .catch(() => {});
   }
-}, 1000);
+}, 1500);
 
 // =========================================================================
 // TAB AI: AUTONOMOUS LLM AI RACE DIRECTOR CONTROLLER

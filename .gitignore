@@ -4,9 +4,10 @@ __pycache__/
 *$py.class
 .pytest_cache/
 
-# Runtime user config, logs, and local save backups (NEVER commit user data)
+# Runtime user config, logs, PID lock, and local save backups (NEVER commit user data)
 config.json
 trainer.log
+trainer.pid
 *.log
 backups/
 *.sav

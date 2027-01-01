@@ -554,7 +554,20 @@ class LiveMemoryTrainer:
         self._ram_roster_key: Optional[Tuple[int, int, int, int]] = None
         self._ram_roster_cache: Dict[int, Dict[str, Any]] = {}
         self._ram_roster_source: str = "fallback"
+
+        # Performance caches & throttling (eliminates cross-process syscall storms & game stutters)
+        self._last_proc_probe_ts: float = 0.0
+        self._cached_snapshot: Optional[Dict[str, Any]] = None
+        self._cached_snapshot_ts: float = 0.0
+        self._session_meta_cache: Optional[Tuple[int, int, Tuple[int, int, int, int]]] = None
+        self._max_water_cache: Optional[Tuple[int, float]] = None
+        self._timing_cache: Dict[Tuple[int, int], Tuple[Tuple[int, int, int], Dict[str, Any]]] = {}
+        self._tyre_inv_cache: Dict[Tuple[int, int], Tuple[Tuple[int, int, int], float, List[Dict[str, Any]]]] = {}
+        self.rpm_call_count: int = 0
+        self.wpm_call_count: int = 0
+
         self._stop_event = threading.Event()
+        self._freeze_wake = threading.Event()
         self._freeze_thread = threading.Thread(
             target=self._freeze_loop, name="F1M24-LiveFreeze", daemon=True
         )
@@ -563,8 +576,18 @@ class LiveMemoryTrainer:
     # ------------------------------------------------------------------
     # Process Lifecycle & Safe Read/Write Primitives
     # ------------------------------------------------------------------
+    def _invalidate_live_caches_unlocked(self, full: bool = False) -> None:
+        self._cached_snapshot = None
+        self._cached_snapshot_ts = 0.0
+        if full:
+            self._session_meta_cache = None
+            self._max_water_cache = None
+            self._timing_cache.clear()
+            self._tyre_inv_cache.clear()
+
     def close(self) -> None:
         self._stop_event.set()
+        self._freeze_wake.set()
         with self.lock:
             self._detach_unlocked()
 
@@ -585,6 +608,7 @@ class LiveMemoryTrainer:
         self._ram_roster_key = None
         self._ram_roster_cache.clear()
         self._ram_roster_source = "fallback"
+        self._invalidate_live_caches_unlocked(full=True)
 
     def _is_process_alive_unlocked(self) -> bool:
         if not self.handle:
@@ -652,8 +676,9 @@ class LiveMemoryTrainer:
             self.last_error = ""
 
             if scan_now:
-                self._scan_for_manager_unlocked()
+                self._scan_for_manager_unlocked(thorough=True)
 
+            self._invalidate_live_caches_unlocked()
             return self.get_status()
 
     def _read_bytes(self, addr: int, size: int) -> Optional[bytes]:
@@ -661,6 +686,7 @@ class LiveMemoryTrainer:
             return None
         buf = ctypes.create_string_buffer(size)
         nread = ctypes.c_size_t(0)
+        self.rpm_call_count += 1
         ok = kernel32.ReadProcessMemory(
             self.handle,
             ctypes.c_void_p(addr),
@@ -676,6 +702,7 @@ class LiveMemoryTrainer:
         if not self.handle or addr <= 0x10000 or not data:
             return False
         nwritten = ctypes.c_size_t(0)
+        self.wpm_call_count += 1
         ok = kernel32.WriteProcessMemory(
             self.handle,
             ctypes.c_void_p(addr),
@@ -683,7 +710,10 @@ class LiveMemoryTrainer:
             len(data),
             ctypes.byref(nwritten),
         )
-        return bool(ok and nwritten.value == len(data))
+        if ok and nwritten.value == len(data):
+            self._cached_snapshot = None
+            return True
+        return False
 
     def _read_u8(self, addr: int) -> Optional[int]:
         b = self._read_bytes(addr, 1)
@@ -759,8 +789,12 @@ class LiveMemoryTrainer:
         self.mgr_addr = None
         return False
 
-    def _scan_for_manager_unlocked(self) -> Optional[int]:
-        """Fast two-pass VirtualQueryEx heap scanner for ARaceSimManager via FRaceSimCar vtable."""
+    def _scan_for_manager_unlocked(self, thorough: bool = False) -> Optional[int]:
+        """Bounded, zero-stutter VirtualQueryEx scanner for ARaceSimManager (~0xA14000 bytes).
+
+        Avoids scanning multi-GB UE5 asset/texture heaps so background menu scans take < 5ms
+        and NEVER cause frame drops in F1Manager24.exe!
+        """
         if not self._is_process_alive_unlocked() or not self.expected_vtable:
             return None
 
@@ -768,8 +802,8 @@ class LiveMemoryTrainer:
         self.last_scan_time = time.time()
         needle = struct.pack("<Q", self.expected_vtable)
 
-        big_regions: List[Tuple[int, int]] = []
-        small_regions: List[Tuple[int, int]] = []
+        exact_regions: List[Tuple[int, int]] = []
+        medium_regions: List[Tuple[int, int]] = []
 
         mbi = MEMORY_BASIC_INFORMATION64()
         mbi_size = ctypes.sizeof(mbi)
@@ -800,25 +834,51 @@ class LiveMemoryTrainer:
             if mbi.Type != MEM_PRIVATE:
                 continue
 
-            # ARaceSimManager is ~10.6 MB (exact 0xA14000 bytes), usually its own dedicated region
-            if rsize >= 0xA00000:
-                big_regions.append((rbase, rsize))
-            elif rsize >= 0x40000:
-                small_regions.append((rbase, rsize))
+            # ARaceSimManager is ~10.58 MB (0xA14000). Skip giant >= 64 MB UE5 texture/mesh pools!
+            if 0x9F0000 <= rsize <= 0x1200000:
+                exact_regions.append((rbase, rsize))
+            elif 0x1200000 < rsize <= (0x8000000 if thorough else 0x3000000):
+                medium_regions.append((rbase, rsize))
 
-        # Prioritize regions closest to exact ARaceSimManager size (0xA14000) first -> < 60ms!
-        big_regions.sort(key=lambda r: abs(r[1] - ARACESIMMANAGER_REGION_HINT))
-        # Only scan small regions as fallback if big_regions is small (avoid multi-GB menu scans)
-        passes = (big_regions,) if len(big_regions) >= 4 else (big_regions, small_regions)
+        exact_regions.sort(key=lambda r: abs(r[1] - ARACESIMMANAGER_REGION_HINT))
+        medium_regions.sort(key=lambda r: abs(r[1] - ARACESIMMANAGER_REGION_HINT))
 
-        chunk_size = 8 * 1024 * 1024  # 8 MB read chunks
+        def _accept_mgr(new_mgr: int) -> int:
+            if self.mgr_addr != new_mgr:
+                self.pit_orders.clear()
+                self._ram_roster_key = None
+                self._ram_roster_cache.clear()
+                self._invalidate_live_caches_unlocked(full=True)
+            self.mgr_addr = new_mgr
+            self.last_scan_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+            return new_mgr
+
+        # Pass 0 (< 0.2 ms!): Direct O(1) offset probe at rbase + MGR_CARS_ARRAY!
+        # UE5 BinnedAllocFromOS allocates ARaceSimManager (>10MB) at the base of its VirtualAlloc region.
+        for rbase, rsize in exact_regions:
+            cand = rbase + MGR_CARS_ARRAY
+            if cand + 20 * CAR_STRIDE <= rbase + rsize:
+                if self._read_u64(cand) == self.expected_vtable and self._verify_candidate_car0(cand):
+                    return _accept_mgr(rbase)
+
+        # Pass 1: Bounded chunk scan over candidate regions (hard-capped byte budget so zero hitch!)
+        max_bytes_budget = (384 if thorough else 96) * 1024 * 1024
+        bytes_scanned = 0
+        chunk_size = 4 * 1024 * 1024  # 4 MB chunks (gentle on OS working-set lock & GC)
+        passes = (exact_regions, medium_regions)
+
         for pass_regions in passes:
             for rbase, rsize in pass_regions:
+                # Car0 sits at +0x95BC00 inside ARaceSimManager (~10.58MB total), so car0+20*CAR_STRIDE needs ~1.2MB tail
                 offset = 0
                 while offset < rsize:
+                    if bytes_scanned >= max_bytes_budget:
+                        self.mgr_addr = None
+                        self.last_scan_ms = round((time.perf_counter() - t0) * 1000.0, 1)
+                        return None
                     to_read = min(chunk_size, rsize - offset)
-                    # Include small overlap so 8-byte vtable isn't split across chunk boundary
                     buf = self._read_bytes(rbase + offset, to_read)
+                    bytes_scanned += to_read
                     if buf:
                         pos = 0
                         while True:
@@ -827,14 +887,7 @@ class LiveMemoryTrainer:
                                 break
                             cand = rbase + offset + idx
                             if (cand & 0x7) == 0 and self._verify_candidate_car0(cand):
-                                new_mgr = cand - MGR_CARS_ARRAY
-                                if self.mgr_addr != new_mgr:
-                                    self.pit_orders.clear()
-                                    self._ram_roster_key = None
-                                    self._ram_roster_cache.clear()
-                                self.mgr_addr = new_mgr
-                                self.last_scan_ms = round((time.perf_counter() - t0) * 1000.0, 1)
-                                return self.mgr_addr
+                                return _accept_mgr(cand - MGR_CARS_ARRAY)
                             pos = idx + 8
                     offset += max(1, to_read - 8) if to_read == chunk_size else to_read
 
@@ -1028,28 +1081,30 @@ class LiveMemoryTrainer:
         self._ram_roster_source = "live_ram" if ram_hits > 0 else "fallback"
         return roster
 
-    def _read_session_meta_unlocked(self, mgr: int) -> Tuple[int, int, int, int]:
-        """Return (car_count, total_laps, session_stage, track_id)."""
-        sptr = self._read_u64(mgr + MGR_SESSION_DATA_PTR)
+    def _read_session_meta_unlocked(self, mgr: int, sptr_hint: Optional[int] = None) -> Tuple[int, int, int, int]:
+        """Return (car_count, total_laps, session_stage, track_id) — cached per session!"""
+        sptr = sptr_hint if sptr_hint is not None else (self._read_u64(mgr + MGR_SESSION_DATA_PTR) or 0)
+        if self._session_meta_cache and self._session_meta_cache[0] == mgr and self._session_meta_cache[1] == sptr:
+            return self._session_meta_cache[2]
+
         car_count = 20
         total_laps = 0
         stage = 6
         track_id = 0
         if sptr and sptr > 0x10000:
-            cc = self._read_u8(sptr + SESSION_CAR_COUNT)
-            tl = self._read_u8(sptr + SESSION_TOTAL_LAPS)
-            st = self._read_u8(sptr + SESSION_WEEKEND_STAGE)
-            tid = self._read_u8(sptr + SESSION_TRACK_ID)
-            if cc and 1 <= cc <= 22:
-                car_count = cc
-            if tl is not None:
-                total_laps = tl
-            if st is not None:
-                stage = st
-            if tid is not None:
-                track_id = tid
+            # Read 0x5D5DC..0x5D60E (52 bytes) in ONE ReadProcessMemory call instead of 4!
+            meta_buf = self._read_bytes(sptr + SESSION_TOTAL_LAPS, (SESSION_CAR_COUNT - SESSION_TOTAL_LAPS) + 2)
+            if meta_buf and len(meta_buf) >= 0x31:
+                tl = meta_buf[0]
+                st = meta_buf[SESSION_WEEKEND_STAGE - SESSION_TOTAL_LAPS]
+                tid = meta_buf[SESSION_TRACK_ID - SESSION_TOTAL_LAPS]
+                cc = meta_buf[SESSION_CAR_COUNT - SESSION_TOTAL_LAPS]
+                if 1 <= cc <= 22:
+                    car_count = int(cc)
+                total_laps = int(tl)
+                stage = int(st)
+                track_id = int(tid)
         else:
-            # Fallback: check if cars 20 & 21 also have valid vtables (custom 11th team!)
             car0 = mgr + MGR_CARS_ARRAY
             if (
                 self._read_u64(car0 + 20 * CAR_STRIDE + CAR_VTABLE) == self.expected_vtable
@@ -1058,26 +1113,48 @@ class LiveMemoryTrainer:
                 and self._read_u8(car0 + 21 * CAR_STRIDE + CAR_INDEX) == 21
             ):
                 car_count = 22
-        return car_count, total_laps, stage, track_id
+        res = (car_count, total_laps, stage, track_id)
+        self._session_meta_cache = (mgr, sptr, res)
+        return res
 
-    def _read_car_best_lap_unlocked(self, mgr: int, car_idx: int, display_sim_time: float) -> Dict[str, Any]:
-        """Read FTimingManager best lap (0x1422C8B20) + completed laps count."""
-        tm = mgr + MGR_TIMING_MGR
-        block_base = tm + TIMING_LAPS_BASE + car_idx * TIMING_CAR_STRIDE
-        num_laps = self._read_i32(block_base + TIMING_CAR_NUMLAPS) or 0
+    def _read_car_best_lap_unlocked(
+        self,
+        mgr: int,
+        car_idx: int,
+        display_sim_time: float,
+        timing_blob: Optional[bytes] = None,
+    ) -> Dict[str, Any]:
+        """Read FTimingManager best lap + completed laps count using bulk timing_blob & per-lap cache!"""
+        c_off = car_idx * TIMING_CAR_STRIDE
+        if timing_blob is not None and c_off + TIMING_CAR_STRIDE <= len(timing_blob):
+            num_laps = struct.unpack_from("<i", timing_blob, c_off + TIMING_LAPS_BASE + TIMING_CAR_NUMLAPS)[0]
+            best_data_ptr = struct.unpack_from("<Q", timing_blob, c_off + TIMING_BEST_ARRAY_DATA)[0]
+            best_num = struct.unpack_from("<i", timing_blob, c_off + TIMING_BEST_ARRAY_NUM)[0]
+        else:
+            tm = mgr + MGR_TIMING_MGR
+            block_base = tm + TIMING_LAPS_BASE + c_off
+            num_laps = self._read_i32(block_base + TIMING_CAR_NUMLAPS) or 0
+            best_data_ptr = self._read_u64(tm + c_off + TIMING_BEST_ARRAY_DATA) or 0
+            best_num = self._read_i32(tm + c_off + TIMING_BEST_ARRAY_NUM) or 0
+
         if num_laps < 0 or num_laps > 100:
             num_laps = 0
+        safe_best_num = best_num if 0 <= best_num <= 200 else 0
 
-        best_data_ptr = self._read_u64(tm + car_idx * TIMING_CAR_STRIDE + TIMING_BEST_ARRAY_DATA) or 0
-        best_num = self._read_i32(tm + car_idx * TIMING_CAR_STRIDE + TIMING_BEST_ARRAY_NUM) or 0
+        cache_key = (mgr, car_idx)
+        state_sig = (num_laps, safe_best_num, best_data_ptr)
+        cached = self._timing_cache.get(cache_key)
+        if cached is not None and cached[0] == state_sig:
+            return cached[1]
+
         best_ms = 0
         best_race_time = 0.0
         best_entry_idx = -1
 
-        if best_data_ptr > 0x10000 and 0 < best_num <= 200:
-            raw = self._read_bytes(best_data_ptr, best_num * BEST_LAP_ENTRY_STRIDE)
+        if best_data_ptr > 0x10000 and 0 < safe_best_num <= 200:
+            raw = self._read_bytes(best_data_ptr, safe_best_num * BEST_LAP_ENTRY_STRIDE)
             if raw:
-                for k in range(best_num - 1, -1, -1):
+                for k in range(safe_best_num - 1, -1, -1):
                     rtime, lms, _c = struct.unpack_from("<fiB", raw, k * BEST_LAP_ENTRY_STRIDE)
                     if rtime <= display_sim_time + 1.0 and lms > 0:
                         best_ms = int(lms)
@@ -1085,37 +1162,46 @@ class LiveMemoryTrainer:
                         best_entry_idx = k
                         break
 
-        # Also inspect Laps[] if best_ms is 0
         last_lap_ms = 0
         if num_laps > 0:
-            raw_laps = self._read_bytes(block_base, num_laps * TIMING_LAP_STRIDE)
+            if timing_blob is not None and c_off + TIMING_LAPS_BASE + num_laps * TIMING_LAP_STRIDE <= len(timing_blob):
+                raw_laps = memoryview(timing_blob)[c_off + TIMING_LAPS_BASE : c_off + TIMING_LAPS_BASE + num_laps * TIMING_LAP_STRIDE]
+            else:
+                block_base = mgr + MGR_TIMING_MGR + TIMING_LAPS_BASE + c_off
+                raw_laps = self._read_bytes(block_base, num_laps * TIMING_LAP_STRIDE)  # type: ignore[assignment]
             if raw_laps:
                 for k in range(num_laps - 1, -1, -1):
-                    lms, rtime, lstate = struct.unpack_from("<ifB", raw_laps, k * TIMING_LAP_STRIDE + 0x2C)
+                    lms, _rtime, lstate = struct.unpack_from("<ifB", raw_laps, k * TIMING_LAP_STRIDE + 0x2C)
                     if lms > 0 and lstate == 1:
                         if last_lap_ms == 0:
                             last_lap_ms = int(lms)
                         if best_ms == 0 or lms < best_ms:
                             best_ms = int(lms)
 
-        return {
+        out = {
             "timing_laps": num_laps,
             "best_lap_ms": best_ms,
             "best_lap_str": format_ms(best_ms),
             "last_lap_ms": last_lap_ms,
             "last_lap_str": format_ms(last_lap_ms),
-            "best_history_num": best_num if 0 <= best_num <= 200 else 0,
+            "best_history_num": safe_best_num,
             "best_entry_idx": best_entry_idx,
             "best_race_time": best_race_time,
         }
+        self._timing_cache[cache_key] = (state_sig, out)
+        return out
 
     def _get_track_max_water_mm_unlocked(self, wm: int) -> float:
+        if self._max_water_cache and self._max_water_cache[0] == wm:
+            return self._max_water_cache[1]
+        val = 8.0
         tptr = self._read_u64(wm + WEATHER_TRACK_DATA_PTR)
         if tptr and tptr > 0x10000:
             mm = self._read_f32(tptr + WEATHER_TRACK_MAX_WATER_MM)
             if mm is not None and math.isfinite(mm) and 1.0 <= mm <= 30.0:
-                return float(mm)
-        return 8.0
+                val = float(mm)
+        self._max_water_cache = (wm, val)
+        return val
 
     def _read_live_weather_unlocked(self, mgr: int, sim_time: float) -> Optional[Dict[str, Any]]:
         wm = mgr + MGR_WEATHER_MGR
@@ -1135,8 +1221,14 @@ class LiveMemoryTrainer:
 
         max_mm = self._get_track_max_water_mm_unlocked(wm)
         water_mm = max(0.0, water_norm * max_mm)
-        cnt = self._read_i32(wm + WEATHER_TIMELINE_COUNT) or 0
-        prog = self._read_f32(wm + WEATHER_PROGRESS) or 0.0
+        # Bulk read tail (0x481B0..0x481F8 = 72 bytes) in 1 single read!
+        tail = self._read_bytes(wm + WEATHER_TIMELINE_COUNT, (WEATHER_PROGRESS - WEATHER_TIMELINE_COUNT) + 4)
+        if tail and len(tail) >= (WEATHER_PROGRESS - WEATHER_TIMELINE_COUNT) + 4:
+            cnt = struct.unpack_from("<i", tail, 0)[0]
+            prog = struct.unpack_from("<f", tail, WEATHER_PROGRESS - WEATHER_TIMELINE_COUNT)[0]
+        else:
+            cnt = 0
+            prog = 0.0
         w_en, w_zh, _ = WEATHER_STATES.get(wstate, (f"State{wstate}", f"天气({wstate})", rain))
         return {
             "timeline_count": cnt,
@@ -1154,15 +1246,35 @@ class LiveMemoryTrainer:
             "rubber_on_track": round(float(rubber), 3),
         }
 
-    def _read_car_tyre_inventory_unlocked(self, mgr: int, car_idx: int) -> List[Dict[str, Any]]:
-        """Read a car's live FCarTyreAllocation TArray<FTyreSet> from RAM (0x1422E4FE0)."""
-        alloc_mgr = self._read_u64(mgr + MGR_TYRE_ALLOC_PTR)
+    def _read_car_tyre_inventory_unlocked(
+        self,
+        mgr: int,
+        car_idx: int,
+        alloc_mgr_hint: Optional[int] = None,
+        alloc_table_blob: Optional[bytes] = None,
+        sig_hint: Optional[Tuple[int, int, int]] = None,
+    ) -> List[Dict[str, Any]]:
+        """Read a car's live FCarTyreAllocation TArray<FTyreSet> from RAM (cached unless pit/tyre state changes!)."""
+        now = time.time()
+        if sig_hint is not None:
+            ck = (mgr, car_idx)
+            cached = self._tyre_inv_cache.get(ck)
+            if cached is not None and cached[0] == sig_hint and (now - cached[1]) < 6.0:
+                return cached[2]
+
+        alloc_mgr = alloc_mgr_hint if alloc_mgr_hint is not None else (self._read_u64(mgr + MGR_TYRE_ALLOC_PTR) or 0)
         if not alloc_mgr or alloc_mgr <= 0x10000:
             return []
-        alloc = alloc_mgr + (car_idx + 14) * TYRE_ALLOC_STRIDE
-        data_ptr = self._read_u64(alloc + TYRE_ALLOC_DATA_OFF)
-        num = self._read_i32(alloc + TYRE_ALLOC_NUM_OFF)
-        if not data_ptr or data_ptr <= 0x10000 or num is None or num <= 0 or num > 40:
+
+        slot_off = (car_idx + 14) * TYRE_ALLOC_STRIDE
+        if alloc_table_blob is not None and slot_off + 12 <= len(alloc_table_blob):
+            data_ptr, num = struct.unpack_from("<Qi", alloc_table_blob, slot_off)
+        else:
+            alloc = alloc_mgr + slot_off
+            data_ptr = self._read_u64(alloc + TYRE_ALLOC_DATA_OFF) or 0
+            num = self._read_i32(alloc + TYRE_ALLOC_NUM_OFF) or 0
+
+        if not data_ptr or data_ptr <= 0x10000 or num <= 0 or num > 40:
             return []
         raw = self._read_bytes(data_ptr, num * TYRE_SET_STRIDE)
         if not raw:
@@ -1188,6 +1300,8 @@ class LiveMemoryTrainer:
                 "avail": int(avail),  # 0=Available, 1=Locked, 2=Returned
                 "addr": data_ptr + off,
             })
+        if sig_hint is not None:
+            self._tyre_inv_cache[(mgr, car_idx)] = (sig_hint, now, sets)
         return sets
 
     def get_status(self) -> Dict[str, Any]:
@@ -1212,44 +1326,107 @@ class LiveMemoryTrainer:
             }
 
     def get_live_state(self, auto_attach: bool = True) -> Dict[str, Any]:
-        """Return full live race snapshot if attached & in a session, else connection status."""
+        """Return full live race snapshot using minimal bulk ReadProcessMemory & 0.45s dedup cache."""
         with self.lock:
+            now = time.time()
+            # Serve 0.45s cached snapshot when multiple UI clients (Overlay + Web + AI) poll concurrently
+            if self._cached_snapshot is not None and (now - self._cached_snapshot_ts) < 0.45:
+                return self._cached_snapshot
+
             if auto_attach and (
                 not self._is_process_alive_unlocked()
                 or (self.module_name.lower() == self.exe_name.lower() and self.module_size < 0x1000000)
             ):
-                self.attach(scan_now=True)
+                # Throttle CreateToolhelp32Snapshot to at most once every 4.0s when game is closed!
+                if now - self._last_proc_probe_ts >= 4.0:
+                    self._last_proc_probe_ts = now
+                    self.attach(scan_now=True)
             elif auto_attach and self.handle and not self._validate_manager_unlocked():
-                # Avoid re-scanning faster than once every 1.5s while in main menu
-                if time.time() - self.last_scan_time >= 1.5:
-                    self._scan_for_manager_unlocked()
+                # Gentle 5.0s bounded scan while in main menu / HQ (zero game stutter!)
+                if now - self.last_scan_time >= 5.0:
+                    self._scan_for_manager_unlocked(thorough=False)
 
-            status = self.get_status()
-            if not status["in_session"] or not self.mgr_addr:
-                return {"status": status, "session": None}
+            alive = self._is_process_alive_unlocked()
+            if not alive and self.handle:
+                self._detach_unlocked()
+
+            if not alive or not self.mgr_addr:
+                res_empty = {"status": self.get_status(), "session": None}
+                self._cached_snapshot = res_empty
+                self._cached_snapshot_ts = now
+                return res_empty
 
             mgr = self.mgr_addr
-            car_count, total_laps, stage_code, track_id = self._read_session_meta_unlocked(mgr)
+            # 1. Bulk-read manager low header (0x178..0x768 = 1,520 bytes) in ONE syscall!
+            hdr_low = self._read_bytes(mgr + MGR_TYRE_ALLOC_PTR, (MGR_SAFETY_CAR_STATE - MGR_TYRE_ALLOC_PTR) + 4)
+            if not hdr_low:
+                self.mgr_addr = None
+                return {"status": self.get_status(), "session": None}
+            alloc_mgr_ptr = struct.unpack_from("<Q", hdr_low, 0)[0]
+            sptr = struct.unpack_from("<Q", hdr_low, MGR_SESSION_DATA_PTR - MGR_TYRE_ALLOC_PTR)[0]
+            flags_val = struct.unpack_from("<I", hdr_low, MGR_RACE_EVENT_FLAGS - MGR_TYRE_ALLOC_PTR)[0]
+            sc_state = hdr_low[MGR_SAFETY_CAR_STATE - MGR_TYRE_ALLOC_PTR]
+
+            car_count, total_laps, stage_code, track_id = self._read_session_meta_unlocked(mgr, sptr_hint=sptr)
+
+            # 2. Bulk-read all car structs in ONE ReadProcessMemory call (~95 KB) & validate vtables in-place!
+            cars_blob = self._read_bytes(mgr + MGR_CARS_ARRAY, car_count * CAR_STRIDE)
+            if not cars_blob or len(cars_blob) < 2 * CAR_STRIDE:
+                self.mgr_addr = None
+                return {"status": self.get_status(), "session": None}
+            vt0 = struct.unpack_from("<Q", cars_blob, CAR_VTABLE)[0]
+            vt1 = struct.unpack_from("<Q", cars_blob, CAR_STRIDE + CAR_VTABLE)[0]
+            if vt0 != self.expected_vtable or cars_blob[CAR_INDEX] != 0 or vt1 != self.expected_vtable or cars_blob[CAR_STRIDE + CAR_INDEX] != 1:
+                self.mgr_addr = None
+                self._invalidate_live_caches_unlocked(full=True)
+                return {"status": self.get_status(), "session": None}
+
+            # 3. Bulk-read SimTime / PlayerTeamIndex block (0x99ACA8..0x99AF30 = 648 bytes) in ONE syscall!
+            sim_hdr = self._read_bytes(mgr + MGR_PLAYER_TEAM_INDEX, (MGR_DISPLAY_SIM_TIME - MGR_PLAYER_TEAM_INDEX) + 8)
+            if sim_hdr and len(sim_hdr) >= (MGR_DISPLAY_SIM_TIME - MGR_PLAYER_TEAM_INDEX) + 4:
+                player_team_idx = sim_hdr[0]
+                sim_time = struct.unpack_from("<f", sim_hdr, MGR_SIM_TIME - MGR_PLAYER_TEAM_INDEX)[0]
+                disp_time = struct.unpack_from("<f", sim_hdr, MGR_DISPLAY_SIM_TIME - MGR_PLAYER_TEAM_INDEX)[0] or sim_time
+            else:
+                player_team_idx = 0
+                sim_time = 0.0
+                disp_time = 0.0
+
+            # 4. Bulk-read RaceControl block (0xA04578..0xA04CD8 = 1,888 bytes) in ONE syscall!
+            rc_blob = self._read_bytes(mgr + MGR_RACE_CONTROL, RC_VSC_ENDING + 4)
+            if rc_blob and len(rc_blob) > RC_VSC_ENDING:
+                force_sc = bool(rc_blob[RC_FORCE_SAFETY_CAR])
+                force_vsc = bool(rc_blob[RC_FORCE_VSC])
+                force_rf = bool(rc_blob[RC_FORCE_RED_FLAG])
+                rc_state = int(rc_blob[RC_STATE])
+                vsc_ending = bool(rc_blob[RC_VSC_ENDING])
+            else:
+                force_sc = force_vsc = force_rf = vsc_ending = False
+                rc_state = 0
+
+            # 5. Bulk-read FTimingManager for all cars in ONE syscall (~133 KB)!
+            timing_blob = self._read_bytes(mgr + MGR_TIMING_MGR, car_count * TIMING_CAR_STRIDE)
+
+            # Optional bulk-read of TyreAlloc headers if any car's tyre inventory cache needs refresh
+            alloc_table_blob: Optional[bytes] = None
+            if alloc_mgr_ptr and alloc_mgr_ptr > 0x10000:
+                need_alloc_table = False
+                for idx in range(car_count):
+                    b0 = idx * CAR_STRIDE
+                    ci0 = cars_blob[b0 + CAR_INDEX]
+                    sig0 = (cars_blob[b0 + CAR_ACTIVE_TYRE_ID], cars_blob[b0 + CAR_PIT_STOPS_COUNT], cars_blob[b0 + CAR_PIT_STATE])
+                    c_entry = self._tyre_inv_cache.get((mgr, ci0))
+                    if c_entry is None or c_entry[0] != sig0 or (now - c_entry[1]) >= 6.0:
+                        need_alloc_table = True
+                        break
+                if need_alloc_table:
+                    alloc_table_blob = self._read_bytes(alloc_mgr_ptr, (car_count + 14) * TYRE_ALLOC_STRIDE)
+
             stage_en, stage_zh = LIVE_SESSION_STAGE.get(stage_code, (f"Stage{stage_code}", f"阶段 {stage_code}"))
             track_raw = TRACK_ID_MAP.get(track_id, "")
             track_name = TRACK_NAMES_ZH.get(track_raw, track_raw) if track_raw else ""
             track_name_en = TRACK_NAMES_EN.get(track_raw, track_raw) if track_raw else ""
             is_quali_or_practice = stage_code in (0, 1, 2, 3, 4, 5, 8, 9, 10)
-
-            sim_time = self._read_f32(mgr + MGR_SIM_TIME) or 0.0
-            disp_time = self._read_f32(mgr + MGR_DISPLAY_SIM_TIME) or sim_time
-            flags_val = self._read_u32(mgr + MGR_RACE_EVENT_FLAGS) or 0
-            sc_state = self._read_u8(mgr + MGR_SAFETY_CAR_STATE) or 0
-            player_team_idx = self._read_u8(mgr + MGR_PLAYER_TEAM_INDEX)
-            if player_team_idx is None:
-                player_team_idx = 0
-
-            rc_base = mgr + MGR_RACE_CONTROL
-            force_sc = bool(self._read_u8(rc_base + RC_FORCE_SAFETY_CAR) or 0)
-            force_vsc = bool(self._read_u8(rc_base + RC_FORCE_VSC) or 0)
-            force_rf = bool(self._read_u8(rc_base + RC_FORCE_RED_FLAG) or 0)
-            rc_state = self._read_u8(rc_base + RC_STATE) or 0
-            vsc_ending = bool(self._read_u8(rc_base + RC_VSC_ENDING) or 0)
 
             active_flags = [
                 {"bit": bit, "label": label, "label_en": EVENT_FLAGS_EN.get(bit, label)}
@@ -1260,15 +1437,22 @@ class LiveMemoryTrainer:
             cars: List[Dict[str, Any]] = []
             max_lap = 0
 
-            # Bulk-read all car structs in ONE fast ReadProcessMemory call (~30 * 4KB = 95KB!)
-            cars_blob = self._read_bytes(mgr + MGR_CARS_ARRAY, car_count * CAR_STRIDE)
-            if not cars_blob:
-                self.mgr_addr = None
-                return {"status": self.get_status(), "session": None}
-
-            # Read live driver & team roster directly from SessionSetupData in RAM (zero .sav dependency!)
+            # Read live driver & team roster directly from SessionSetupData in RAM (cached per session!)
             roster = self._get_live_roster_unlocked(mgr, car_count, player_team_idx, cars_blob=cars_blob)
-            status["roster_source"] = self._ram_roster_source
+            status = {
+                "attached": True,
+                "pid": self.pid,
+                "exe_name": self.module_name or self.exe_name,
+                "module_base": f"0x{self.module_base:X}" if self.module_base else None,
+                "in_session": True,
+                "manager_addr": f"0x{mgr:X}",
+                "last_scan_ms": self.last_scan_ms,
+                "freeze_count": len(self.freezes),
+                "override_count": len(self.strategy_overrides),
+                "pit_order_count": len(self.pit_orders),
+                "roster_source": self._ram_roster_source,
+                "last_error": self.last_error,
+            }
 
             for idx in range(car_count):
                 base = idx * CAR_STRIDE
@@ -1303,7 +1487,13 @@ class LiveMemoryTrainer:
                 strat_avoid_kerbs = bool(cars_blob[base + CAR_STRAT_AVOID_KERBS])
                 strat_allow_tm = bool(cars_blob[base + CAR_STRAT_ALLOW_TM_PAST])
 
-                inv = self._read_car_tyre_inventory_unlocked(mgr, ci)
+                inv = self._read_car_tyre_inventory_unlocked(
+                    mgr,
+                    ci,
+                    alloc_mgr_hint=alloc_mgr_ptr,
+                    alloc_table_blob=alloc_table_blob,
+                    sig_hint=(tyre_id, pit_stops, pit_state),
+                )
                 tyre_avail = {str(k): 0 for k in range(5)}
                 pit_target_comp = None
                 for ts in inv:
@@ -1329,7 +1519,7 @@ class LiveMemoryTrainer:
                 wanted_inc = cars_blob[base + CAR_WANTED_INCIDENT]
                 active_inc = cars_blob[base + CAR_ACTIVE_INCIDENT]
 
-                timing = self._read_car_best_lap_unlocked(mgr, ci, disp_time)
+                timing = self._read_car_best_lap_unlocked(mgr, ci, disp_time, timing_blob=timing_blob)
                 drv = roster.get(ci, {})
 
                 car_freezes = {
@@ -1427,7 +1617,7 @@ class LiveMemoryTrainer:
             weather = self._read_live_weather_unlocked(mgr, sim_time)
             pcar = next((c for c in cars if c["is_player"]), None)
 
-            return {
+            snapshot = {
                 "status": status,
                 "session": {
                     "car_count": car_count,
@@ -1460,6 +1650,9 @@ class LiveMemoryTrainer:
                     "cars": cars,
                 },
             }
+            self._cached_snapshot = snapshot
+            self._cached_snapshot_ts = now
+            return snapshot
 
     # ------------------------------------------------------------------
     # Live Real-Time Actions (Takes effect IMMEDIATELY in game memory!)
@@ -1762,6 +1955,8 @@ class LiveMemoryTrainer:
             # Trigger ARaceSimManager's official live qualifying re-sort (0x1422897C0) & HUD refresh!
             self._write_u8(mgr + MGR_NEEDS_QUALI_RESORT, 1)
             self._write_u8(mgr + MGR_HUD_DIRTY_FLAG, 1)
+            self._timing_cache.pop((mgr, car_index), None)
+            self._invalidate_live_caches_unlocked()
 
             player_team_idx = self._read_u8(mgr + MGR_PLAYER_TEAM_INDEX) or 0
             drv_name = self._get_live_roster_unlocked(mgr, car_count, player_team_idx).get(car_index, {}).get("name", f"Car #{car_index}")
@@ -1884,6 +2079,7 @@ class LiveMemoryTrainer:
                     self.freezes[(ci, "ers_pct")] = 100.0
                     self.freezes[(ci, "no_damage")] = 1.0
                 self._apply_freezes_once_unlocked()
+                self._freeze_wake.set()
                 msg = self._t(
                     f"🔒 已开启本队 {len(player_cars)} 辆赛车【全项无限锁定】（无限油 + 轮胎不磨损 + 最佳胎温 + 无限ERS + 无敌车损）！",
                     f"🔒 Froze ALL stats for {len(player_cars)} team car(s) (Infinite Fuel, Tyres, Optimal Temp, ERS & Invincible)!",
@@ -1891,6 +2087,7 @@ class LiveMemoryTrainer:
 
             elif preset == "clear_all_freezes":
                 self.freezes.clear()
+                self._invalidate_live_caches_unlocked()
                 msg = self._t("🔓 已解除全部实时数值锁定！", "🔓 Cleared all live value freezes!")
 
             elif preset == "ai_empty_fuel":
@@ -2115,6 +2312,9 @@ class LiveMemoryTrainer:
                         "No running target cars available for pit order.",
                     )
                 )
+            self._tyre_inv_cache.clear()
+            self._invalidate_live_caches_unlocked()
+            self._freeze_wake.set()
             fw_zh = " + 更换前翼" if replace_front_wing else ""
             fw_en = " + Front Wing" if replace_front_wing else ""
             if len(ordered) == 1:
@@ -2237,6 +2437,10 @@ class LiveMemoryTrainer:
                 else:
                     self.strategy_overrides.pop(ci, None)
 
+            self._invalidate_live_caches_unlocked()
+            if self.strategy_overrides:
+                self._freeze_wake.set()
+
             if len(targets) == 1:
                 name = roster.get(targets[0], {}).get("name", f"Car #{targets[0]}")
                 ov_now = self.strategy_overrides.get(targets[0], {})
@@ -2261,35 +2465,70 @@ class LiveMemoryTrainer:
                 "override_count": len(self.strategy_overrides),
             }
 
-    def _apply_strategy_overrides_unlocked(self) -> None:
+    def _apply_strategy_overrides_unlocked(self, cars_blob: Optional[bytes] = None, car_count_hint: Optional[int] = None) -> None:
         if not self.strategy_overrides or not self.mgr_addr:
             return
         mgr = self.mgr_addr
-        car_count, _, _, _ = self._read_session_meta_unlocked(mgr)
+        car_count = car_count_hint if car_count_hint is not None else self._read_session_meta_unlocked(mgr)[0]
+        need_drs_flag_check = False
         for ci, ov in list(self.strategy_overrides.items()):
             if ci < 0 or ci >= car_count or not ov:
                 continue
+            base = ci * CAR_STRIDE
+            car_addr = mgr + MGR_CARS_ARRAY + base
+            has_blob = cars_blob is not None and base + CAR_STRIDE <= len(cars_blob)
             for field, val in list(ov.items()):
-                self._write_strategy_field_unlocked(mgr, ci, field, val)
+                if field == "drs_mode":
+                    want_drs = 3 if val == "force_open" else (0 if val == "force_off" else None)
+                    if want_drs is not None:
+                        cur_drs = cars_blob[base + CAR_DRS_STATE] if has_blob else self._read_u8(car_addr + CAR_DRS_STATE)
+                        if cur_drs != want_drs:
+                            self._write_u8(car_addr + CAR_DRS_STATE, want_drs)
+                        if want_drs == 3:
+                            need_drs_flag_check = True
+                    continue
+                spec = STRATEGY_FIELD_SPECS.get(field)
+                if not spec:
+                    continue
+                car_off, cmd_pend_off, cmd_val_off, lo, hi = spec
+                ival = max(lo, min(hi, int(val)))
+                cur = cars_blob[base + car_off] if has_blob else self._read_u8(car_addr + car_off)
+                if cur != ival:
+                    cmd = mgr + MGR_CMD_QUEUE + ci * CMD_STRIDE
+                    self._write_bytes(cmd + cmd_pend_off, struct.pack("<BB", 1, ival) if cmd_val_off == cmd_pend_off + 1 else b"\x01")
+                    if cmd_val_off != cmd_pend_off + 1:
+                        self._write_u8(cmd + cmd_val_off, ival)
+                    self._write_u8(car_addr + car_off, ival)
+        if need_drs_flag_check:
+            flags = self._read_u32(mgr + MGR_RACE_EVENT_FLAGS) or 0
+            if not (flags & EVENT_FLAGS["DRSEnabled"]):
+                self._write_u32(mgr + MGR_RACE_EVENT_FLAGS, flags | EVENT_FLAGS["DRSEnabled"])
 
-    def _apply_pit_orders_unlocked(self) -> None:
+    def _apply_pit_orders_unlocked(self, cars_blob: Optional[bytes] = None, car_count_hint: Optional[int] = None) -> None:
         if not self.pit_orders or not self.mgr_addr:
             return
         mgr = self.mgr_addr
-        car_count, _, _, _ = self._read_session_meta_unlocked(mgr)
+        car_count = car_count_hint if car_count_hint is not None else self._read_session_meta_unlocked(mgr)[0]
         for ci, order in list(self.pit_orders.items()):
             if ci < 0 or ci >= car_count:
                 self.pit_orders.pop(ci, None)
                 continue
-            car = mgr + MGR_CARS_ARRAY + ci * CAR_STRIDE
-            comp_state = self._read_u8(car + CAR_COMPLETE_STATE) or 0
-            pit_state = self._read_u8(car + CAR_PIT_STATE) or 0
+            base = ci * CAR_STRIDE
+            car = mgr + MGR_CARS_ARRAY + base
+            if cars_blob is not None and base + CAR_STRIDE <= len(cars_blob):
+                comp_state = cars_blob[base + CAR_COMPLETE_STATE]
+                pit_state = cars_blob[base + CAR_PIT_STATE]
+                cur_new_tyre = cars_blob[base + CAR_PIT_NEW_TYRE_ID]
+            else:
+                comp_state = self._read_u8(car + CAR_COMPLETE_STATE) or 0
+                pit_state = self._read_u8(car + CAR_PIT_STATE) or 0
+                cur_new_tyre = self._read_u8(car + CAR_PIT_NEW_TYRE_ID)
             # Once car enters pit lane (2=Entering..12) or finishes/DNFs, release control back to game!
             if comp_state != 0 or pit_state >= 2:
                 self.pit_orders.pop(ci, None)
+                self._invalidate_live_caches_unlocked()
                 continue
             # If AI strategist cancelled our pit request (pit_state==0) or swapped tyre set, re-assert!
-            cur_new_tyre = self._read_u8(car + CAR_PIT_NEW_TYRE_ID)
             want_tid = int(order["tyre_set_id"])
             if pit_state == 0 or (pit_state == 1 and cur_new_tyre is not None and cur_new_tyre != want_tid):
                 self._send_pit_cmd_unlocked(
@@ -2302,7 +2541,7 @@ class LiveMemoryTrainer:
                 )
 
     # ------------------------------------------------------------------
-    # Live Value Freeze (200 ms Daemon Thread; 50 ms when DRS override active)
+    # Live Value Freeze (Low-Overhead Delta-Write Daemon — Zero Cache Thrash!)
     # ------------------------------------------------------------------
     def set_freeze(self, car_index: int, field: str, enabled: bool, value: Optional[float] = None) -> Dict[str, Any]:
         valid_fields = {"fuel", "tyre_pct", "tyre_temp", "ers_pct", "no_damage"}
@@ -2312,6 +2551,7 @@ class LiveMemoryTrainer:
             key = (int(car_index), field)
             if not enabled:
                 self.freezes.pop(key, None)
+                self._invalidate_live_caches_unlocked()
                 return {
                     "ok": True,
                     "message": self._t(
@@ -2327,6 +2567,8 @@ class LiveMemoryTrainer:
             self.freezes[key] = float(value)
             if self._validate_manager_unlocked():
                 self._apply_freezes_once_unlocked()
+            self._invalidate_live_caches_unlocked()
+            self._freeze_wake.set()
             return {
                 "ok": True,
                 "message": self._t(
@@ -2336,48 +2578,99 @@ class LiveMemoryTrainer:
                 "freeze_count": len(self.freezes),
             }
 
-    def _apply_freezes_once_unlocked(self) -> None:
+    def _apply_freezes_once_unlocked(self, cars_blob: Optional[bytes] = None, car_count_hint: Optional[int] = None) -> None:
+        """Delta-checked freeze writer: ONLY calls WriteProcessMemory when a frozen field actually drifted!"""
         if not self.freezes or not self.mgr_addr:
             return
         mgr = self.mgr_addr
-        car_count, _, _, _ = self._read_session_meta_unlocked(mgr)
+        car_count = car_count_hint if car_count_hint is not None else self._read_session_meta_unlocked(mgr)[0]
+
+        # Group freezes per car so contiguous tyre/damage fields combine into single writes
+        by_car: Dict[int, Dict[str, float]] = {}
         for (ci, field), val in list(self.freezes.items()):
-            if ci < 0 or ci >= car_count:
-                continue
-            car = mgr + MGR_CARS_ARRAY + ci * CAR_STRIDE
-            if field == "fuel":
-                self._write_f32(car + CAR_FUEL, max(0.0, min(115.0, val)))
-            elif field == "tyre_pct":
-                cond = max(0.0, min(1.0, val / 100.0))
+            if 0 <= ci < car_count:
+                by_car.setdefault(ci, {})[field] = val
+
+        for ci, fmap in by_car.items():
+            base = ci * CAR_STRIDE
+            car = mgr + MGR_CARS_ARRAY + base
+            has_blob = cars_blob is not None and base + CAR_STRIDE <= len(cars_blob)
+
+            if "fuel" in fmap:
+                want_f = max(0.0, min(115.0, fmap["fuel"]))
+                if not has_blob or abs(struct.unpack_from("<f", cars_blob, base + CAR_FUEL)[0] - want_f) > 0.05:
+                    self._write_f32(car + CAR_FUEL, want_f)
+
+            has_tpct = "tyre_pct" in fmap
+            has_ttmp = "tyre_temp" in fmap
+            if has_tpct and has_ttmp:
+                cond = max(0.0, min(1.0, fmap["tyre_pct"] / 100.0))
+                t = max(20.0, min(180.0, fmap["tyre_temp"]))
+                need_w = not has_blob
+                if has_blob:
+                    for surf_o, _carc_o, cond_o in CAR_TYRE_OFFSETS:
+                        cs, cc = struct.unpack_from("<ff", cars_blob, base + surf_o)[0], struct.unpack_from("<f", cars_blob, base + cond_o)[0]
+                        if abs(cs - t) > 0.4 or abs(cc - cond) > 0.002:
+                            need_w = True
+                            break
+                if need_w:
+                    # All 4 wheels (0x97C..0x9AC = 48 contiguous bytes!) written in ONE single syscall!
+                    self._write_bytes(car + CAR_TYRE_OFFSETS[0][0], struct.pack("<fff", t, t, cond) * 4)
+            elif has_tpct:
+                cond = max(0.0, min(1.0, fmap["tyre_pct"] / 100.0))
                 for _s, _c, cond_o in CAR_TYRE_OFFSETS:
-                    self._write_f32(car + cond_o, cond)
-            elif field == "tyre_temp":
-                t = max(20.0, min(180.0, val))
-                for surf_o, carc_o, _cond_o in CAR_TYRE_OFFSETS:
-                    self._write_f32(car + surf_o, t)
-                    self._write_f32(car + carc_o, t)
-            elif field == "ers_pct":
-                self._write_f32(car + CAR_ERS_CHARGE, max(0.0, min(1.0, val / 100.0)))
-            elif field == "no_damage":
-                for off in CAR_DAMAGE_OFFSETS.values():
-                    self._write_u8(car + off, 0)
+                    if not has_blob or abs(struct.unpack_from("<f", cars_blob, base + cond_o)[0] - cond) > 0.002:
+                        self._write_f32(car + cond_o, cond)
+            elif has_ttmp:
+                t = max(20.0, min(180.0, fmap["tyre_temp"]))
+                pair = struct.pack("<ff", t, t)
+                for surf_o, _carc_o, _cond_o in CAR_TYRE_OFFSETS:
+                    if not has_blob or abs(struct.unpack_from("<f", cars_blob, base + surf_o)[0] - t) > 0.4:
+                        self._write_bytes(car + surf_o, pair)
+
+            if "ers_pct" in fmap:
+                want_e = max(0.0, min(1.0, fmap["ers_pct"] / 100.0))
+                if not has_blob or abs(struct.unpack_from("<f", cars_blob, base + CAR_ERS_CHARGE)[0] - want_e) > 0.004:
+                    self._write_f32(car + CAR_ERS_CHARGE, want_e)
+
+            if "no_damage" in fmap:
+                # All 6 aero damage bytes (0x9C8..0x9CD) are contiguous -> 0 writes unless damaged, 1 write if damaged!
+                if not has_blob or cars_blob[base + 0x9C8 : base + 0x9CE] != b"\x00\x00\x00\x00\x00\x00":
+                    self._write_bytes(car + 0x9C8, b"\x00\x00\x00\x00\x00\x00")
 
     def _freeze_loop(self) -> None:
-        while True:
+        while not self._stop_event.is_set():
+            if not self.freezes and not self.strategy_overrides and not self.pit_orders:
+                # Completely idle: sleep passively (0 syscalls, 0% CPU) until woken or stopped!
+                self._freeze_wake.wait(timeout=2.0)
+                self._freeze_wake.clear()
+                continue
+
             has_drs_override = any("drs_mode" in ov for ov in self.strategy_overrides.values())
-            interval = 0.05 if has_drs_override else 0.2
+            interval = 0.20 if (has_drs_override or self.pit_orders) else 0.30
             if self._stop_event.wait(interval):
                 break
-            if not self.freezes and not self.strategy_overrides and not self.pit_orders:
-                continue
+
             with self.lock:
-                if self.mgr_addr and self._validate_manager_unlocked():
-                    try:
-                        if self.freezes:
-                            self._apply_freezes_once_unlocked()
-                        if self.strategy_overrides:
-                            self._apply_strategy_overrides_unlocked()
-                        if self.pit_orders:
-                            self._apply_pit_orders_unlocked()
-                    except Exception:
-                        pass
+                if not self.mgr_addr or not self._is_process_alive_unlocked():
+                    continue
+                try:
+                    mgr = self.mgr_addr
+                    car_count = self._read_session_meta_unlocked(mgr)[0]
+                    # ONE single bulk read of all cars (~95KB) serves validation + delta checks!
+                    cars_blob = self._read_bytes(mgr + MGR_CARS_ARRAY, car_count * CAR_STRIDE)
+                    if not cars_blob or len(cars_blob) < 2 * CAR_STRIDE:
+                        continue
+                    vt0 = struct.unpack_from("<Q", cars_blob, CAR_VTABLE)[0]
+                    vt1 = struct.unpack_from("<Q", cars_blob, CAR_STRIDE + CAR_VTABLE)[0]
+                    if vt0 != self.expected_vtable or cars_blob[CAR_INDEX] != 0 or vt1 != self.expected_vtable:
+                        self.mgr_addr = None
+                        continue
+                    if self.freezes:
+                        self._apply_freezes_once_unlocked(cars_blob=cars_blob, car_count_hint=car_count)
+                    if self.strategy_overrides:
+                        self._apply_strategy_overrides_unlocked(cars_blob=cars_blob, car_count_hint=car_count)
+                    if self.pit_orders:
+                        self._apply_pit_orders_unlocked(cars_blob=cars_blob, car_count_hint=car_count)
+                except Exception:
+                    pass

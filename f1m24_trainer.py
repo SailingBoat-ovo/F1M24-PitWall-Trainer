@@ -6,6 +6,8 @@
 from __future__ import annotations
 
 import argparse
+import atexit
+import ctypes
 import http.server
 import json
 import mimetypes
@@ -16,6 +18,7 @@ import socketserver
 import subprocess
 import sys
 import threading
+import time
 import traceback
 import urllib.parse
 import webbrowser
@@ -58,6 +61,8 @@ class AppState:
         self.live.lang = self.lang
         self.ai = AIDirectorEngine(self.live, self.trainer_root, lang=self.lang)
         self.overlay: Any = None
+        self.standalone_process: bool = False
+        self.last_http_ts: float = time.time()
 
     def get_cached_roster(self) -> Dict[int, Dict[str, Any]]:
         return dict(self.cached_roster)
@@ -163,6 +168,7 @@ def make_handler(state: AppState, server_ref: Optional[list] = None):
             return json.loads(raw.decode("utf-8"))
 
         def do_GET(self) -> None:
+            state.last_http_ts = time.time()
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
             qs = urllib.parse.parse_qs(parsed.query)
@@ -243,6 +249,7 @@ def make_handler(state: AppState, server_ref: Optional[list] = None):
                 self._send_json({"ok": False, "error": str(exc)}, status=400)
 
         def do_POST(self) -> None:
+            state.last_http_ts = time.time()
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
 
@@ -277,6 +284,16 @@ def make_handler(state: AppState, server_ref: Optional[list] = None):
                     if server_ref and server_ref[0] is not None:
                         srv = server_ref[0]
                         threading.Thread(target=srv.shutdown, daemon=True).start()
+                    if state.standalone_process:
+                        # Hard exit failsafe so pythonw.exe NEVER lingers in background!
+                        def _hard_exit():
+                            time.sleep(0.8)
+                            try:
+                                state.close()
+                            except Exception:
+                                pass
+                            os._exit(0)
+                        threading.Thread(target=_hard_exit, daemon=True).start()
                     return
 
                 if path == "/api/overlay/show":
@@ -694,12 +711,27 @@ def make_handler(state: AppState, server_ref: Optional[list] = None):
 
 class ReusableTCPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
-    allow_reuse_address = True
+    # CRITICAL ON WINDOWS: SO_REUSEADDR on Windows allows MULTIPLE pythonw.exe processes
+    # to stack onto the exact same port 18024! Must be False + SO_EXCLUSIVEADDRUSE!
+    allow_reuse_address = (os.name != "nt")
+
+    def server_bind(self) -> None:
+        if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            try:
+                self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            except OSError:
+                pass
+        super().server_bind()
 
 
 def find_free_port(preferred: int = 18024) -> int:
     for port in range(preferred, preferred + 50):
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
+            if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                try:
+                    s.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+                except OSError:
+                    pass
             try:
                 s.bind(("127.0.0.1", port))
                 return port
@@ -733,24 +765,64 @@ def launch_app_window(url: str) -> None:
     webbrowser.open(url)
 
 
-def shutdown_existing_instance(port: int) -> None:
-    """Gracefully ask any previously running trainer on the same port to exit so port stays stable."""
-    if port <= 0:
-        return
-    import urllib.request
+def _kill_pid_if_python(pid: int) -> bool:
+    """Safely terminate a stale python/pythonw trainer PID on Windows."""
+    if pid <= 0 or pid == os.getpid():
+        return False
+    if os.name != "nt":
+        return False
     try:
-        req = urllib.request.Request(
-            f"http://127.0.0.1:{port}/api/shutdown",
-            data=b"{}",
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=0.6):
-            pass
-        import time
-        time.sleep(0.25)
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        PROCESS_TERMINATE = 0x0001
+        PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+        h = k32.OpenProcess(PROCESS_TERMINATE | PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not h:
+            return False
+        try:
+            buf = ctypes.create_unicode_buffer(512)
+            sz = ctypes.c_uint32(512)
+            if k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(sz)):
+                exe_lower = buf.value.lower()
+                if "python" not in Path(exe_lower).name:
+                    return False
+            k32.TerminateProcess(h, 0)
+            return True
+        finally:
+            k32.CloseHandle(h)
     except Exception:
-        pass
+        return False
+
+
+def shutdown_existing_instance(port: int, trainer_root: Path = TRAINER_ROOT) -> None:
+    """Stop ALL previously running trainer instances (via HTTP shutdown + PID lockfile) so zero zombies accumulate!"""
+    import urllib.request
+
+    # 1. Drain any stacked listeners on the port via /api/shutdown
+    if port > 0:
+        for _ in range(4):
+            try:
+                req = urllib.request.Request(
+                    f"http://127.0.0.1:{port}/api/shutdown",
+                    data=b"{}",
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                with urllib.request.urlopen(req, timeout=0.5):
+                    pass
+                time.sleep(0.25)
+            except Exception:
+                break
+
+    # 2. Check trainer.pid in case an older pythonw.exe hung without answering HTTP
+    pid_file = trainer_root / "trainer.pid"
+    if port == 18024 and pid_file.is_file():
+        try:
+            old_pid = int(pid_file.read_text(encoding="utf-8").strip())
+            if old_pid != os.getpid():
+                _kill_pid_if_python(old_pid)
+                time.sleep(0.15)
+        except Exception:
+            pass
 
 
 def create_server(
@@ -766,7 +838,7 @@ def create_server(
         except Exception:
             pass
     if port > 0:
-        shutdown_existing_instance(port)
+        shutdown_existing_instance(port, trainer_root)
     actual_port = port if port == 0 else find_free_port(port)
     server_ref: list[Any] = [None]
     server = ReusableTCPServer(("127.0.0.1", actual_port), make_handler(state, server_ref))
@@ -805,6 +877,24 @@ def main() -> None:
 
     chosen_lang = save_lang(TRAINER_ROOT, args.lang) if args.lang else load_saved_lang(TRAINER_ROOT)
     server, state = create_server(port=args.port, auto_load=(not args.save), lang=chosen_lang)
+    state.standalone_process = True
+
+    # Write singleton PID lockfile and remove on exit
+    pid_file = TRAINER_ROOT / "trainer.pid"
+    try:
+        pid_file.write_text(str(os.getpid()), encoding="utf-8")
+    except Exception:
+        pass
+
+    def _cleanup_pid_file() -> None:
+        try:
+            if pid_file.is_file() and pid_file.read_text(encoding="utf-8").strip() == str(os.getpid()):
+                pid_file.unlink()
+        except Exception:
+            pass
+
+    atexit.register(_cleanup_pid_file)
+
     if args.save:
         state.open_save(args.save)
 
@@ -812,7 +902,7 @@ def main() -> None:
     url = f"http://127.0.0.1:{bound_port}/?lang={state.lang}"
     print("=" * 60)
     print("  F1 Manager 2024 Pit-Wall Trainer (In-Game Overlay + Web)")
-    print(f"  Local URL: {url}  |  Lang: {state.lang.upper()}")
+    print(f"  Local URL: {url}  |  Lang: {state.lang.upper()}  |  PID: {os.getpid()}")
     print(f"  Open Source (GPL-3.0): {REPO_URL}")
     print("=" * 60)
 
@@ -823,7 +913,7 @@ def main() -> None:
 
         srv_thread = threading.Thread(
             target=server.serve_forever,
-            kwargs={"poll_interval": 0.2},
+            kwargs={"poll_interval": 0.5},
             name="F1M24-HttpServer",
             daemon=True,
         )
@@ -859,17 +949,36 @@ def main() -> None:
         except KeyboardInterrupt:
             pass
         finally:
+            _cleanup_pid_file()
+            t_kill = threading.Timer(1.5, lambda: os._exit(0))
+            t_kill.daemon = True
+            t_kill.start()
             server.shutdown()
             server.server_close()
             state.close()
     else:
         if not args.no_browser:
             threading.Timer(0.4, launch_app_window, args=(url,)).start()
+            # In --web-only mode, auto-exit cleanly if all browser tabs have been closed
+            # (no HTTP requests for > 75s AND AI Director is not actively running)
+            def _web_idle_watchdog() -> None:
+                time.sleep(45.0)  # initial browser startup grace period
+                while True:
+                    time.sleep(10.0)
+                    idle_sec = time.time() - state.last_http_ts
+                    if idle_sec > 75.0 and not state.ai.running:
+                        _cleanup_pid_file()
+                        threading.Thread(target=server.shutdown, daemon=True).start()
+                        return
+
+            threading.Thread(target=_web_idle_watchdog, name="F1M24-WebWatchdog", daemon=True).start()
+
         try:
-            server.serve_forever(poll_interval=0.2)
+            server.serve_forever(poll_interval=0.5)
         except KeyboardInterrupt:
             print("\n正在关闭修改器...")
         finally:
+            _cleanup_pid_file()
             server.server_close()
             state.close()
 

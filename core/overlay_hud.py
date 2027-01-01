@@ -34,6 +34,10 @@ from .live_memory import LiveMemoryTrainer
 # ---------------------------------------------------------------------------
 # Win32 Window & Hotkey Constants (64-bit safe)
 # ---------------------------------------------------------------------------
+kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+kernel32.GetCurrentThreadId.argtypes = []
+kernel32.GetCurrentThreadId.restype = wt.DWORD
+
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 try:
     shcore = ctypes.WinDLL("shcore", use_last_error=True)
@@ -44,6 +48,7 @@ GWL_EXSTYLE = -20
 WS_EX_TOOLWINDOW = 0x00000080
 WS_EX_TOPMOST = 0x00000008
 WS_EX_APPWINDOW = 0x00040000
+WS_EX_LAYERED = 0x00080000
 
 HWND_TOPMOST = ctypes.c_void_p(-1)
 SWP_NOSIZE = 0x0001
@@ -122,6 +127,12 @@ user32.UnregisterHotKey.restype = wt.BOOL
 
 user32.PeekMessageW.argtypes = [ctypes.POINTER(MSG), wt.HWND, wt.UINT, wt.UINT, wt.UINT]
 user32.PeekMessageW.restype = wt.BOOL
+
+user32.GetMessageW.argtypes = [ctypes.POINTER(MSG), wt.HWND, wt.UINT, wt.UINT]
+user32.GetMessageW.restype = wt.BOOL
+
+user32.PostThreadMessageW.argtypes = [wt.DWORD, wt.UINT, ctypes.c_size_t, ctypes.c_ssize_t]
+user32.PostThreadMessageW.restype = wt.BOOL
 
 if ctypes.sizeof(ctypes.c_void_p) == 8:
     user32.GetWindowLongPtrW.argtypes = [wt.HWND, ctypes.c_int]
@@ -242,19 +253,33 @@ def set_borderless_fullscreen() -> Tuple[bool, str]:
 
 
 # ---------------------------------------------------------------------------
-# Global Hotkey Listener Thread
+# Global Hotkey Listener Thread (Zero-Polling Blocking GetMessageW!)
 # ---------------------------------------------------------------------------
 class GlobalHotkeyThread(threading.Thread):
-    def __init__(self, out_queue: "queue.Queue[int]"):
+    def __init__(self, out_queue: "queue.Queue[int]", wake_cb: Optional[Callable[[], None]] = None):
         super().__init__(name="F1M24-GlobalHotkeys", daemon=True)
         self.out_queue = out_queue
+        self.wake_cb = wake_cb
         self._stop_evt = threading.Event()
+        self.win32_tid: int = 0
         self.registered_ids: List[int] = []
 
     def stop(self) -> None:
         self._stop_evt.set()
+        if self.win32_tid:
+            try:
+                user32.PostThreadMessageW(self.win32_tid, WM_QUIT, 0, 0)
+            except Exception:
+                pass
 
     def run(self) -> None:
+        self.win32_tid = int(kernel32.GetCurrentThreadId())
+        msg = MSG()
+        # Force creation of thread Win32 message queue before stop() could post WM_QUIT
+        user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, 0)
+        if self._stop_evt.is_set():
+            return
+
         bindings = [
             (HOTKEY_TOGGLE_F9, MOD_NOREPEAT, VK_F9),
             (HOTKEY_TOGGLE_INS, MOD_NOREPEAT, VK_INSERT),
@@ -269,16 +294,19 @@ class GlobalHotkeyThread(threading.Thread):
             except Exception:
                 pass
 
-        msg = MSG()
-        PM_REMOVE = 0x0001
         try:
+            # Block at 0.00% CPU in kernel until a registered hotkey fires or WM_QUIT arrives!
             while not self._stop_evt.is_set():
-                while user32.PeekMessageW(ctypes.byref(msg), None, 0, 0, PM_REMOVE):
-                    if msg.message == WM_HOTKEY:
-                        self.out_queue.put(int(msg.wParam))
-                    elif msg.message == WM_QUIT:
-                        return
-                time.sleep(0.03)
+                ret = user32.GetMessageW(ctypes.byref(msg), None, 0, 0)
+                if ret <= 0 or msg.message == WM_QUIT:
+                    break
+                if msg.message == WM_HOTKEY:
+                    self.out_queue.put(int(msg.wParam))
+                    if self.wake_cb:
+                        try:
+                            self.wake_cb()
+                        except Exception:
+                            pass
         finally:
             for hk_id in self.registered_ids:
                 try:
@@ -331,8 +359,14 @@ class InGameOverlayHUD:
         self.on_lang_change = on_lang_change
         self._seen_game_running = False
         self._game_gone_since: Optional[float] = None
+        self._docked_to_pid: Optional[int] = None
+        self._prev_fg_was_game = False
+        self._lbl_cache: Dict[int, Tuple[Any, ...]] = {}
+        self._combo_cache: Dict[int, Tuple[str, ...]] = {}
 
-        self.alpha = 0.92
+        # Default to 1.0 (100% opaque, NO WS_EX_LAYERED!) so Windows 10/11 DWM + DX12
+        # keeps Hardware Flip / Multiplane Overlay (MPO) & G-Sync at full native FPS!
+        self.alpha = 1.0
         self.only_in_game = False
         self.user_dragged = False
         self.hidden_by_focus = False
@@ -350,7 +384,7 @@ class InGameOverlayHUD:
 
         self.cmd_queue: "queue.Queue[Tuple[str, Any]]" = queue.Queue()
         self.hk_queue: "queue.Queue[int]" = queue.Queue()
-        self.hk_thread = GlobalHotkeyThread(self.hk_queue)
+        self.hk_thread = GlobalHotkeyThread(self.hk_queue, wake_cb=self._wake_tk_queue)
 
         self.root: Optional[tk.Tk] = None
         self.hwnd: int = 0
@@ -368,17 +402,28 @@ class InGameOverlayHUD:
     # ------------------------------------------------------------------
     # Thread-safe External Control (callable from HTTP server thread)
     # ------------------------------------------------------------------
+    def _wake_tk_queue(self) -> None:
+        if self.root and not self._closing:
+            try:
+                self.root.event_generate("<<TrainerQueueWake>>", when="tail")
+            except Exception:
+                pass
+
     def request_show(self) -> None:
         self.cmd_queue.put(("show_expand", None))
+        self._wake_tk_queue()
 
     def request_toggle(self) -> None:
         self.cmd_queue.put(("toggle", None))
+        self._wake_tk_queue()
 
     def request_lang(self, lang: str) -> None:
         self.cmd_queue.put(("set_lang", normalize_lang(lang)))
+        self._wake_tk_queue()
 
     def request_close(self) -> None:
         self.cmd_queue.put(("close", None))
+        self._wake_tk_queue()
 
     # ------------------------------------------------------------------
     # Main GUI Lifecycle (runs on main thread)
@@ -391,7 +436,8 @@ class InGameOverlayHUD:
         self.root.configure(bg=BG)
         self.root.overrideredirect(True)
         self.root.attributes("-topmost", True)
-        self.root.attributes("-alpha", self.alpha)
+        if self.alpha < 0.99:
+            self.root.attributes("-alpha", self.alpha)
 
         try:
             dpi = self.root.winfo_fpixels("1i")
@@ -405,6 +451,8 @@ class InGameOverlayHUD:
         self.col_h = int(36 * min(self.scale, 1.25))
 
         self._setup_ttk_styles()
+        self._lbl_cache.clear()
+        self._combo_cache.clear()
         self._build_ui()
 
         # Pack correct view first, then dock to game window top-right, then reveal cleanly (zero flash!)
@@ -418,13 +466,15 @@ class InGameOverlayHUD:
         self.hwnd = int(parent if parent else wid)
         self._apply_win32_overlay_style()
 
-        # Start global hotkeys
+        self.root.bind("<<TrainerQueueWake>>", lambda _e: self._drain_queues())
+
+        # Start global hotkeys (zero-polling blocking GetMessageW)
         self.hk_thread.start()
 
-        # Start periodic loops
-        self.root.after(80, self._tick_queues)
-        self.root.after(200, self._trigger_live_poll)
-        self.root.after(1200, self._tick_topmost_and_dock)
+        # Gentle low-frequency timers (zero DWM/CPU thrashing!)
+        self.root.after(400, self._tick_queues)
+        self.root.after(300, self._trigger_live_poll)
+        self.root.after(3000, self._tick_topmost_and_dock)
 
         try:
             self.root.mainloop()
@@ -437,6 +487,9 @@ class InGameOverlayHUD:
         try:
             ex = _get_wlong(self.hwnd, GWL_EXSTYLE)
             ex = (ex | WS_EX_TOOLWINDOW | WS_EX_TOPMOST) & (~WS_EX_APPWINDOW)
+            # Strip WS_EX_LAYERED when opaque (>=99%) so DX12 MPO / Flip & G-Sync run at full native FPS!
+            if self.alpha >= 0.99:
+                ex = ex & (~WS_EX_LAYERED)
             _set_wlong(self.hwnd, GWL_EXSTYLE, ex)
             user32.SetWindowPos(
                 self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
@@ -1009,12 +1062,12 @@ class InGameOverlayHUD:
         if not self.ai_director:
             return
         d = self.txt_ai_dir.get("1.0", "end").strip()
-        self._run_async(lambda: self.ai_director.start(d))
+        self._run_action(lambda: self.ai_director.start(d))
 
     def _act_ai_stop(self) -> None:
         if not self.ai_director:
             return
-        self._run_async(lambda: self.ai_director.stop())
+        self._run_action(lambda: self.ai_director.stop())
 
     def _act_ai_step(self) -> None:
         if not self.ai_director:
@@ -1023,18 +1076,18 @@ class InGameOverlayHUD:
         if d:
             self.ai_director.directive = d
         self._toast(self._t("ai_busy"), "#93c5fd")
-        self._run_async(lambda: self.ai_director.step_once())
+        self._run_action(lambda: self.ai_director.step_once())
 
     def _act_ai_update_dir(self) -> None:
         if not self.ai_director:
             return
         d = self.txt_ai_dir.get("1.0", "end").strip()
-        self._run_async(lambda: self.ai_director.update_directive(d))
+        self._run_action(lambda: self.ai_director.update_directive(d))
 
     def _act_ai_release(self) -> None:
         if not self.ai_director:
             return
-        self._run_async(lambda: self.ai_director.release_ai_controls(all_controls=False))
+        self._run_action(lambda: self.ai_director.release_ai_controls(all_controls=False))
 
     def _refresh_ai_panel(self) -> None:
         if not self.ai_director or not hasattr(self, "lbl_ai_state"):
@@ -1042,18 +1095,19 @@ class InGameOverlayHUD:
         try:
             st = self.ai_director.get_status()
             if st.get("busy"):
-                self.lbl_ai_state.configure(text=self._t("ai_busy"), fg="#fde047")
+                self._set_lbl(self.lbl_ai_state, text=self._t("ai_busy"), fg="#fde047")
             elif st.get("running"):
-                self.lbl_ai_state.configure(text=self._t("ai_running", n=st.get("step_count", 0)), fg="#34d399")
+                self._set_lbl(self.lbl_ai_state, text=self._t("ai_running", n=st.get("step_count", 0)), fg="#34d399")
             else:
-                self.lbl_ai_state.configure(text=self._t("ai_idle"), fg=MUTED)
+                self._set_lbl(self.lbl_ai_state, text=self._t("ai_idle"), fg=MUTED)
             b = st.get("budget") or {}
-            self.lbl_ai_budget.configure(
+            self._set_lbl(
+                self.lbl_ai_budget,
                 text=self._t(
                     "ai_budget_fmt",
                     mj=b.get("major_used", 0), mj_max=b.get("major_max", 3), mj_cd=int(b.get("major_cooldown_rem", 0)),
                     mn=b.get("minor_used", 0), mn_max=b.get("minor_max", 6), mn_cd=int(b.get("minor_cooldown_rem", 0)),
-                )
+                ),
             )
             lines = []
             if st.get("phase"):
@@ -1065,7 +1119,7 @@ class InGameOverlayHUD:
                 lines.append("→ " + " | ".join(logs[0]["executed"][:4]))
             if st.get("last_error"):
                 lines.append(f"⚠️ {st['last_error']}")
-            self.lbl_ai_thought.configure(text="\n".join(lines) if lines else self._t("ai_no_thought"))
+            self._set_lbl(self.lbl_ai_thought, text="\n".join(lines) if lines else self._t("ai_no_thought"))
         except Exception:
             pass
 
@@ -1140,6 +1194,31 @@ class InGameOverlayHUD:
     # ------------------------------------------------------------------
     # State Transitions, Docking & Polling
     # ------------------------------------------------------------------
+    def _set_lbl(self, widget: tk.Widget, text: Optional[str] = None, fg: Optional[str] = None, bg: Optional[str] = None) -> None:
+        """Diff-checked label configure: avoids Tcl/Tk GDI repaint when nothing changed!"""
+        wid = id(widget)
+        sig = (text, fg, bg)
+        if self._lbl_cache.get(wid) == sig:
+            return
+        self._lbl_cache[wid] = sig
+        kw: Dict[str, Any] = {}
+        if text is not None:
+            kw["text"] = text
+        if fg is not None:
+            kw["fg"] = fg
+        if bg is not None:
+            kw["bg"] = bg
+        if kw:
+            widget.configure(**kw)
+
+    def _set_combo_values(self, cb: ttk.Combobox, values: List[str]) -> None:
+        wid = id(cb)
+        tup = tuple(values)
+        if self._combo_cache.get(wid) == tup:
+            return
+        self._combo_cache[wid] = tup
+        cb["values"] = values
+
     def _switch_tab(self, key: str) -> None:
         self.active_tab = key
         for k, frame in self.tab_frames.items():
@@ -1152,6 +1231,8 @@ class InGameOverlayHUD:
                 btn.configure(bg=F1_RED, fg="#ffffff")
             else:
                 btn.configure(bg=BG_CARD, fg=MUTED)
+        if self.last_live_data and not self.collapsed:
+            self._on_live_data(self.last_live_data)
 
     def _toast(self, msg: str, color: str = "#34d399") -> None:
         if self.root and not self._closing:
@@ -1165,6 +1246,8 @@ class InGameOverlayHUD:
         self._apply_collapsed_state()
         if not self.user_dragged:
             self._dock_window(force=True)
+        if not self.collapsed and self.last_live_data:
+            self._on_live_data(self.last_live_data)
 
     def _apply_collapsed_state(self, update_pos: bool = True) -> None:
         if not self.root:
@@ -1218,6 +1301,8 @@ class InGameOverlayHUD:
             self.outer.destroy()
         except Exception:
             pass
+        self._lbl_cache.clear()
+        self._combo_cache.clear()
         self._build_ui()
         self._switch_tab(prev_tab)
         self._apply_collapsed_state(update_pos=False)
@@ -1234,7 +1319,11 @@ class InGameOverlayHUD:
         try:
             self.alpha = max(0.55, min(1.0, float(val) / 100.0))
             if self.root:
-                self.root.attributes("-alpha", self.alpha)
+                if self.alpha >= 0.99:
+                    self.root.attributes("-alpha", 1.0)
+                    self._apply_win32_overlay_style()
+                else:
+                    self.root.attributes("-alpha", self.alpha)
         except Exception:
             pass
 
@@ -1255,14 +1344,25 @@ class InGameOverlayHUD:
         self._toast(msg, "#34d399" if ok else "#fca5a5")
 
     def _tick_topmost_and_dock(self) -> None:
+        """Lightweight O(1) focus monitor (NO EnumWindows desktop scan, NO redundant SetWindowPos!)."""
         if self._closing or not self.root:
             return
         try:
-            gw = find_game_window(self.live.pid)
-            if self.only_in_game and gw:
-                ghwnd = gw[0]
-                fg = int(user32.GetForegroundWindow() or 0)
-                should_show = (fg == ghwnd or fg == self.hwnd)
+            gpid = self.live.pid
+            fg_hwnd = int(user32.GetForegroundWindow() or 0)
+            fg_pid = wt.DWORD(0)
+            if fg_hwnd:
+                user32.GetWindowThreadProcessId(fg_hwnd, ctypes.byref(fg_pid))
+            fg_is_game = bool(gpid and fg_pid.value == gpid)
+            fg_is_self = bool(self.hwnd and fg_hwnd == self.hwnd)
+
+            # Dock once when game PID first attaches
+            if gpid and self._docked_to_pid != gpid and not self.user_dragged:
+                self._docked_to_pid = gpid
+                self._dock_window(force=False)
+
+            if self.only_in_game and gpid:
+                should_show = fg_is_game or fg_is_self
                 if should_show and self.hidden_by_focus:
                     self.hidden_by_focus = False
                     self.root.deiconify()
@@ -1273,21 +1373,19 @@ class InGameOverlayHUD:
                 self.hidden_by_focus = False
                 self.root.deiconify()
 
-            if not self.hidden_by_focus:
-                if gw and not self.user_dragged and gw[1] != self.last_game_rect:
-                    self._dock_window(force=False)
-                if self.hwnd:
-                    user32.SetWindowPos(
-                        self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
-                    )
+            # Re-assert HWND_TOPMOST ONLY on the edge when game transitions into foreground!
+            if fg_is_game and not self._prev_fg_was_game and not self.hidden_by_focus and self.hwnd:
+                user32.SetWindowPos(
+                    self.hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
+                )
+            self._prev_fg_was_game = fg_is_game
         except Exception:
             pass
-        self.root.after(1200, self._tick_topmost_and_dock)
+        self.root.after(3000, self._tick_topmost_and_dock)
 
-    def _tick_queues(self) -> None:
+    def _drain_queues(self) -> None:
         if self._closing or not self.root:
             return
-        # Process external commands
         while True:
             try:
                 cmd, _arg = self.cmd_queue.get_nowait()
@@ -1299,6 +1397,8 @@ class InGameOverlayHUD:
                 self.root.deiconify()
                 self._apply_collapsed_state()
                 self._dock_window(force=not self.user_dragged)
+                if self.last_live_data:
+                    self._on_live_data(self.last_live_data)
             elif cmd == "toggle":
                 self.toggle_collapse()
             elif cmd == "set_lang":
@@ -1307,7 +1407,6 @@ class InGameOverlayHUD:
                 self._quit_all()
                 return
 
-        # Process global hotkeys
         while True:
             try:
                 hk = self.hk_queue.get_nowait()
@@ -1325,12 +1424,16 @@ class InGameOverlayHUD:
                 else:
                     self._act_batch("player_freeze_all")
 
-        self.root.after(80, self._tick_queues)
+    def _tick_queues(self) -> None:
+        if self._closing or not self.root:
+            return
+        self._drain_queues()
+        self.root.after(400, self._tick_queues)
 
     def _trigger_live_poll(self) -> None:
         if self._closing or not self.root:
             return
-        if not self._poll_busy:
+        if not self._poll_busy and not self.hidden_by_focus:
             self._poll_busy = True
 
             def _worker():
@@ -1342,14 +1445,15 @@ class InGameOverlayHUD:
                     self.root.after(0, lambda d=data: self._on_live_data(d))
 
             threading.Thread(target=_worker, daemon=True).start()
-        self.root.after(1000, self._trigger_live_poll)
+        in_sess = bool(self.last_live_data and (self.last_live_data.get("status") or {}).get("in_session"))
+        next_ms = 2500 if (self.collapsed or not in_sess) else 1500
+        self.root.after(next_ms, self._trigger_live_poll)
 
     def _on_live_data(self, data: Optional[Dict[str, Any]]) -> None:
         self._poll_busy = False
         if not data or self._closing:
             return
         self.last_live_data = data
-        self._refresh_ai_panel()
         st = data.get("status") or {}
         sess = data.get("session")
 
@@ -1372,9 +1476,16 @@ class InGameOverlayHUD:
             trk_short = raw_trk.split("·")[-1].strip()
             trk_prefix = f"{trk_short}·" if trk_short else ""
             stage_lbl = sess["stage_en"] if is_en else sess["stage_zh"]
-            self.hdr_status.configure(text=f"🟢 {trk_prefix}{stage_lbl}{lap_txt} · PID {st['pid']}", fg="#34d399")
-            self.pill_dot.configure(fg="#10b981")
-            self.pill_lbl.configure(text=f"F1M24 {trk_prefix}{sess['stage_en']}{lap_txt} [F9]")
+
+            # Update tiny collapsed pill first (diff-checked -> zero repaint if unchanged!)
+            self._set_lbl(self.pill_dot, fg="#10b981")
+            self._set_lbl(self.pill_lbl, text=f"F1M24 {trk_prefix}{sess['stage_en']}{lap_txt} [F9]")
+
+            # When collapsed into corner pill, skip 100% of hidden widget updates!
+            if self.collapsed:
+                return
+
+            self._set_lbl(self.hdr_status, text=f"🟢 {trk_prefix}{stage_lbl}{lap_txt} · PID {st['pid']}", fg="#34d399")
             if is_en:
                 flags_str = ", ".join(f.get("label_en", f["label"]) for f in sess["active_flags"][:2]) or self._t("green_flag_short")
                 sc_str = sess.get("safety_car_state_en", "None")
@@ -1385,91 +1496,101 @@ class InGameOverlayHUD:
             pit_cnt = st.get("pit_order_count", 0)
             ov_txt = f" | 🎛️{ov_cnt}" if ov_cnt else ""
             pit_txt = f" | 🏁{pit_cnt}" if pit_cnt else ""
-            self.lbl_meta.configure(
-                text=self._t("meta_line", t=sess["sim_time"], sc=sc_str, flags=flags_str, frz=st.get("freeze_count", 0), ov=ov_txt, pit=pit_txt)
+            self._set_lbl(
+                self.lbl_meta,
+                text=self._t("meta_line", t=sess["sim_time"], sc=sc_str, flags=flags_str, frz=st.get("freeze_count", 0), ov=ov_txt, pit=pit_txt),
             )
 
-            # Update crash dropdown, strategy dropdown & cars list
             cars = sess.get("cars") or []
             self._car_rows_cache = cars
-            labels = []
-            new_map: Dict[str, int] = {}
-            strat_labels = []
-            strat_map: Dict[str, int] = {}
             comp_letters = {0: "H", 1: "M", 2: "S", 3: "I", 4: "W"}
-            for c in cars:
-                star = "★" if c["is_player"] else ""
-                dnf = " [DNF]" if c["race_complete_state"] == 3 else ""
-                cl = comp_letters.get(c.get("tyre_compound", 2), "S")
-                lbl = f"P{c['race_position']:02d} {c['driver_name']} ({c['driver_code']}){star}{dnf}"
-                labels.append(lbl)
-                new_map[lbl] = c["car_index"]
 
-                marks = []
-                if c.get("pit_order") or c.get("pit_state", 0) == 1:
-                    marks.append(self._t("tag_pit"))
-                if c.get("strategy_overrides"):
-                    marks.append(f"{self._t('tag_ov')}{len(c['strategy_overrides'])}")
-                m_txt = f" [{','.join(marks)}]" if marks else ""
-                slbl = f"P{c['race_position']:02d} [{cl}] {c['driver_name']} ({c['team_short']}){star}{dnf}{m_txt}"
-                strat_labels.append(slbl)
-                strat_map[slbl] = c["car_index"]
+            # Only refresh widgets belonging to the CURRENTLY VISIBLE tab!
+            if self.active_tab == "race":
+                labels = []
+                new_map: Dict[str, int] = {}
+                for c in cars:
+                    star = "★" if c["is_player"] else ""
+                    dnf = " [DNF]" if c["race_complete_state"] == 3 else ""
+                    lbl = f"P{c['race_position']:02d} {c['driver_name']} ({c['driver_code']}){star}{dnf}"
+                    labels.append(lbl)
+                    new_map[lbl] = c["car_index"]
+                self._car_map_by_label = new_map
+                self._set_combo_values(self.cb_crash_car, labels)
+                if self.var_crash_car.get() not in new_map and labels:
+                    self.var_crash_car.set(labels[0])
 
-            self._car_map_by_label = new_map
-            cur_sel = self.var_crash_car.get()
-            self.cb_crash_car["values"] = labels
-            if cur_sel not in new_map and labels:
-                self.var_crash_car.set(labels[0])
+            elif self.active_tab == "strategy":
+                strat_labels = []
+                strat_map: Dict[str, int] = {}
+                for c in cars:
+                    star = "★" if c["is_player"] else ""
+                    dnf = " [DNF]" if c["race_complete_state"] == 3 else ""
+                    cl = comp_letters.get(c.get("tyre_compound", 2), "S")
+                    marks = []
+                    if c.get("pit_order") or c.get("pit_state", 0) == 1:
+                        marks.append(self._t("tag_pit"))
+                    if c.get("strategy_overrides"):
+                        marks.append(f"{self._t('tag_ov')}{len(c['strategy_overrides'])}")
+                    m_txt = f" [{','.join(marks)}]" if marks else ""
+                    slbl = f"P{c['race_position']:02d} [{cl}] {c['driver_name']} ({c['team_short']}){star}{dnf}{m_txt}"
+                    strat_labels.append(slbl)
+                    strat_map[slbl] = c["car_index"]
 
-            # Keep strategy car selection stable by car_index across position changes
-            self._strat_car_map = strat_map
-            self.cb_strat_car["values"] = strat_labels
-            matched_slbl = None
-            if self._strat_selected_ci is not None:
-                for sl, ci in strat_map.items():
-                    if ci == self._strat_selected_ci:
-                        matched_slbl = sl
-                        break
-            if matched_slbl:
-                self.var_strat_car.set(matched_slbl)
-            elif strat_labels:
-                self.var_strat_car.set(strat_labels[0])
-                self._strat_selected_ci = strat_map[strat_labels[0]]
-                self._sync_strat_controls_for_car(self._strat_selected_ci)
+                self._strat_car_map = strat_map
+                self._set_combo_values(self.cb_strat_car, strat_labels)
+                matched_slbl = None
+                if self._strat_selected_ci is not None:
+                    for sl, ci in strat_map.items():
+                        if ci == self._strat_selected_ci:
+                            matched_slbl = sl
+                            break
+                if matched_slbl:
+                    if self.var_strat_car.get() != matched_slbl:
+                        self.var_strat_car.set(matched_slbl)
+                elif strat_labels:
+                    self.var_strat_car.set(strat_labels[0])
+                    self._strat_selected_ci = strat_map[strat_labels[0]]
+                    self._sync_strat_controls_for_car(self._strat_selected_ci)
 
-            if ov_cnt or pit_cnt:
-                self.lbl_ov_badge.configure(
-                    text=self._t("st_ov_badge", ov=ov_cnt, pit=pit_cnt),
-                    bg="#3a2808", fg="#fde047"
-                )
-            else:
-                self.lbl_ov_badge.configure(
-                    text=self._t("st_all_auto"),
-                    bg="#11241c", fg="#34d399"
-                )
-            self._refresh_strat_car_info()
+                if ov_cnt or pit_cnt:
+                    self._set_lbl(self.lbl_ov_badge, text=self._t("st_ov_badge", ov=ov_cnt, pit=pit_cnt), bg="#3a2808", fg="#fde047")
+                else:
+                    self._set_lbl(self.lbl_ov_badge, text=self._t("st_all_auto"), bg="#11241c", fg="#34d399")
+                self._refresh_strat_car_info()
 
-            # Update weather summary
-            w = sess.get("weather")
-            if w:
-                w_lbl = w.get("weather_en", w["weather_zh"]) if is_en else w["weather_zh"]
-                self.lbl_weather_now.configure(
-                    text=self._t("w_now", w=w_lbl, rain=w["rain"], water=w["water_on_track"], trk=w["track_temp"])
-                )
-
-            if self.active_tab == "cars":
+            elif self.active_tab == "cars":
                 self._render_cars_list()
+
+            elif self.active_tab == "weather":
+                w = sess.get("weather")
+                if w:
+                    w_lbl = w.get("weather_en", w["weather_zh"]) if is_en else w["weather_zh"]
+                    self._set_lbl(
+                        self.lbl_weather_now,
+                        text=self._t("w_now", w=w_lbl, rain=w["rain"], water=w["water_on_track"], trk=w["track_temp"]),
+                    )
+
+            elif self.active_tab == "ai":
+                self._refresh_ai_panel()
+
         elif st.get("attached"):
-            self.hdr_status.configure(text=self._t("hdr_attached_wait", pid=st["pid"]), fg="#fde047")
-            self.pill_dot.configure(fg="#f5b400")
-            self.pill_lbl.configure(text=self._t("pill_wait_race"))
-            self.lbl_meta.configure(text=self._t("meta_menu"))
+            self._set_lbl(self.pill_dot, fg="#f5b400")
+            self._set_lbl(self.pill_lbl, text=self._t("pill_wait_race"))
+            if not self.collapsed:
+                self._set_lbl(self.hdr_status, text=self._t("hdr_attached_wait", pid=st["pid"]), fg="#fde047")
+                self._set_lbl(self.lbl_meta, text=self._t("meta_menu"))
+                if self.active_tab == "ai":
+                    self._refresh_ai_panel()
         else:
-            self.hdr_status.configure(text=self._t("hdr_no_exe"), fg=MUTED)
-            self.pill_dot.configure(fg="#64748b")
-            self.pill_lbl.configure(text=self._t("pill_wait_game"))
-            err = st.get("last_error") or self._t("meta_wait_hint")
-            self.lbl_meta.configure(text=err[:56])
+            self._set_lbl(self.pill_dot, fg="#64748b")
+            self._set_lbl(self.pill_lbl, text=self._t("pill_wait_game"))
+            if not self.collapsed:
+                self._set_lbl(self.hdr_status, text=self._t("hdr_no_exe"), fg=MUTED)
+                err = st.get("last_error") or self._t("meta_wait_hint")
+                self._set_lbl(self.lbl_meta, text=err[:56])
+                if self.active_tab == "ai":
+                    self._refresh_ai_panel()
 
     def _render_cars_list(self) -> None:
         only_p = bool(self.var_only_player.get())
